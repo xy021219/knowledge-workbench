@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Frontend
+node_modules/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Data / runtime
+data/
+!data/.gitkeep
+
+# 面试素材（个人资料，不入库）
+面试素材/
+
+# Environment variables（提交 .env.example，不要提交填好密钥的 .env）
+.env
+.env.local
+
+# 不随公开快照发布
+.cursor/
+docs/
+
+# Claude Code
+.claude/
+
+# Command Code
+.commandcode/
+
+# 日志文件
+*.log
+
+# OS
+.DS_Store
+Thumbs.db

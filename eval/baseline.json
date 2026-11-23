@@ -1,0 +1,30 @@
+{
+  "documents": [
+    {
+      "source": "handbook.txt",
+      "chapter": "第3章 年假",
+      "section": "3.1 天数",
+      "content": "年假编码 LEAVE9 只在第3章。员工每年有五日。"
+    },
+    {
+      "source": "note.txt",
+      "chapter": "第1章 其它",
+      "section": "",
+      "content": "办公室座位在东侧，和年假编码无关。"
+    }
+  ],
+  "cases": [
+    {
+      "question": "LEAVE9 在哪一章",
+      "document": "handbook.txt",
+      "chapter": "第3章 年假",
+      "not_found": false
+    },
+    {
+      "question": "火星基地驻留代号 MXBASE9 怎么规定",
+      "document": "",
+      "chapter": "",
+      "not_found": true
+    }
+  ]
+}
