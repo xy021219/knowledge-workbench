@@ -86,7 +86,7 @@ rag-qa-system/
 ├── docker-compose.yml      # 只启动 PostgreSQL（pgvector）
 ├── alembic/                # 数据库迁移
 ├── db/                     # 表模型
-├── docs/                   # 阶段说明和操作手册
+├── docs/                   # 阶段说明和操作手册（不随本仓库发布）
 ├── requirements.txt
 ├── rag/
 │   ├── __init__.py         # 公共 API 导出
@@ -189,7 +189,7 @@ cd web && npm run dev
 
 ### 4. 使用流程
 
-操作步骤的大纲在 `docs/操作说明.md`。后面加功能时改那一份，避免另写一份把现有入口漏掉。
+操作步骤的完整说明在项目的阶段文档里（不随本仓库发布）。后续加功能时改那一份，避免另写一份把现有入口漏掉。
 
 1. 打开页面先登录。第一次启动会准备账号 `local`，密码是上面的 `LOCAL_PASSWORD`。也可以注册；新注册的人默认不能创建知识库。
 2. 知识库页选择或创建库。创建人进入该库的「管理员」。
@@ -244,7 +244,7 @@ cd web && npm run dev
 # 拆每一步耗时（从 trace 读，按角色归类）
 .venv/Scripts/python.exe -m bench.breakdown
 
-# 按 docs/操作说明.md 的功能清单做接口层回归
+# 接口层功能回归（覆盖登录、库、文档、版本、标签、对比、会话管理）
 .venv/Scripts/python.exe -m bench.smoke
 
 # 只跑不调模型的项（CI 用）
@@ -253,7 +253,7 @@ cd web && npm run dev
 
 ### CI
 
-`.github/workflows/ci.yml` 三道门：pytest + 前端测试、功能回归、评测计数。全部不需要真实模型密钥——嵌入走 `EMBEDDING_MODE=stub`，精排在这些步骤关掉，问答项跳过。说明见 `docs/CI说明.md`。
+`.github/workflows/ci.yml` 三道门：pytest + 前端测试、功能回归、评测计数。全部不需要真实模型密钥——嵌入走 `EMBEDDING_MODE=stub`，精排在这些步骤关掉，问答项跳过。
 
 ## 技术栈
 
