@@ -227,7 +227,9 @@ def test_rerank_order():
     class _FakeClient:
         chat = _FakeChat()
 
-    r._client = _FakeClient()  # 注入假客户端，跳过真实 OpenAI 调用
+    # 客户端改成了每线程一个（见 rag/reranker.py 的 _get_client），
+    # 所以要注入到线程本地存储里，不能只改实例属性。
+    r._local.client = _FakeClient()
     r._model = "fake-model"
     candidates = [
         mk("关于钢板采购价格的说明。", "c1"),

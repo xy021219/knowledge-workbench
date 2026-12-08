@@ -51,6 +51,15 @@ def _now() -> str:
 
 # ---------- 历史摘要压缩（LLM 辅助） ----------
 
+# 摘要提示词。改成别的措辞时，把 `rag/prompt_versions.py` 的 `summary` 版本号加一，
+# 并更新对应的指纹，否则哈希测试会失败。
+SUMMARY_PROMPT = (
+    "请把下面的对话历史压缩成一段简洁的中文摘要，"
+    "保留关键事实、用户意图和已确认的信息，不要遗漏重要细节。\n\n"
+    "{transcript}"
+)
+
+
 def summarize_messages(messages: List[Dict[str, Any]]) -> str:
     """把一批旧消息压缩成一段摘要（失败时退化为简单拼接）
 
@@ -75,16 +84,40 @@ def summarize_messages(messages: List[Dict[str, Any]]) -> str:
             base_url=config.summary.base_url,
             temperature=0,
         )
-        prompt = (
-            "请把下面的对话历史压缩成一段简洁的中文摘要，"
-            "保留关键事实、用户意图和已确认的信息，不要遗漏重要细节。\n\n"
-            f"{transcript}"
-        )
+        prompt = SUMMARY_PROMPT.format(transcript=transcript)
         summary = llm.invoke(prompt).content
         return (summary or "").strip()
     except Exception:
-        # 摘要模型不可用：退化为逐条拼接，至少不丢信息
-        return "历史对话摘要：\n" + transcript
+        # 摘要模型不可用：逐条截断后拼接，不把完整原文搬进摘要。
+        # 旧消息里若夹着长段引用，完整拼接会让摘要变成一大段原文，
+        # 那正是「摘要混进切片原文」的形态。这里只保留每条的头部。
+        return _degraded_summary(messages)
+
+
+def _degraded_summary(messages: List[Dict[str, Any]]) -> str:
+    """模型不可用时的降级摘要：逐条截断，总长受上限约束。
+
+    每条只留前 `summary_line_chars` 个字，超出加省略号；整段超过
+    `summary_max_chars` 就停，后面那些不再写。长度上限只从 `config.py` 来。
+    """
+    from config import config
+
+    per_line = max(int(getattr(config.agent, "summary_line_chars", 0) or 0), 0)
+    total_limit = max(int(getattr(config.agent, "summary_max_chars", 0) or 0), 0)
+    lines: List[str] = ["历史对话摘要："]
+    used = len(lines[0])
+    for item in messages or []:
+        who = "用户" if item.get("role") == "user" else "助手"
+        text = " ".join(str(item.get("content") or "").split())
+        if per_line and len(text) > per_line:
+            text = text[:per_line] + "…"
+        line = f"{who}: {text}"
+        if total_limit and used + len(line) > total_limit:
+            # 装不下就停，不写半条。
+            break
+        lines.append(line)
+        used += len(line)
+    return "\n".join(lines)
 
 
 def format_context_messages(history: List[Dict[str, Any]]) -> str:

@@ -1,0 +1,55 @@
+{
+  "cases": [
+    {
+      "question": "年假有几天",
+      "roles": [
+        {"role": "协调者", "tool": "lookup_knowledge"},
+        {"role": "检索专员", "tool": "rag_retrieve"},
+        {"role": "核对专员", "tool": "check_citation"}
+      ]
+    },
+    {
+      "question": "新版手册改了年假没有，按新版回答",
+      "confirm": {
+        "status": "待确认",
+        "pending": true,
+        "roles": [
+          {"role": "检索专员", "tool": "rag_retrieve"},
+          {"role": "对照专员", "tool": "compare_points"},
+          {"role": "核对专员", "tool": "check_citation"}
+        ],
+        "absent": ["确认人", "协调者"]
+      }
+    },
+    {
+      "question": "这个范围内没有的规定是什么",
+      "confirm": {
+        "status": "已答复",
+        "not_found": true,
+        "answer": "知识库中未找到与问题相关的内容",
+        "absent": ["对照专员", "核对专员", "确认人"]
+      }
+    },
+    {
+      "question": "现行手册里的年假怎么写",
+      "confirm": {
+        "status": "已答复",
+        "pending": false,
+        "check": "通过对齐",
+        "absent": ["对照专员", "确认人"]
+      }
+    },
+    {
+      "question": "PHASE11KEEP 在哪一格",
+      "confirm": {
+        "status": "核对未通过",
+        "pending": false,
+        "answer": "知识库片段对不上这句引用"
+      }
+    },
+    {
+      "question": "年假说法好不好懂",
+      "open": true
+    }
+  ]
+}

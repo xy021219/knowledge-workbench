@@ -1,5 +1,6 @@
 """同一文档两个已入库版本的要点。不调用模型，也不新写切片。"""
 
+import re
 from pathlib import Path
 
 from sqlalchemy import select
@@ -259,6 +260,9 @@ def _package(filename, left_label, right_label, left_no, right_no, points, right
         "role": "对照专员",
         "tool": "compare_points",
         "handed": {"points": points, "sources": sources},
+        "by": "规则",
+        "arguments": {},
+        "executed": True,
     }
 
 
@@ -282,6 +286,53 @@ def compare_points(old_chunks, new_chunks) -> list[dict]:
             "new_text": new_text,
         })
     return points
+
+
+def still_current(engine, kb_id, sources: list[str]) -> list[str]:
+    """挑出已经不是当前版的来源。确认之前调用，换过版就不再采用。
+
+    来源里的「文件名 第N版」是当时采用的版本。文件名对不上库里的文档、
+    或者这一版已经不是当前版，都算失效。没有版本号时按整份文档的当前版判断。
+    """
+    checked: list[str] = []
+    for source in sources or []:
+        name, version = _source_version(source)
+        if not name:
+            continue
+        if not _is_current(engine, kb_id, name, version):
+            checked.append(source)
+    return checked
+
+
+def _source_version(source: str) -> tuple[str, int | None]:
+    match = re.match(r"^(.*?)\s*第(\d+)版", str(source or "").strip())
+    if match:
+        return match.group(1).strip(), int(match.group(2))
+    head = str(source or "").split()
+    return (head[0], None) if head else ("", None)
+
+
+def _is_current(engine, kb_id, filename: str, version_no: int | None) -> bool:
+    with Session(engine) as session:
+        document = session.scalar(
+            select(Document).where(
+                Document.kb_id == kb_id,
+                Document.filename == filename,
+                Document.deleted_at.is_(None),
+            )
+        )
+        if document is None:
+            return False
+        row = session.scalar(
+            select(DocumentVersion).where(
+                DocumentVersion.document_id == document.id,
+                DocumentVersion.status == "ready",
+                DocumentVersion.is_current.is_(True),
+            )
+        )
+        if row is None:
+            return False
+        return version_no is None or row.version_no == version_no
 
 
 def _group(chunks) -> dict[tuple[str, str], list[str]]:

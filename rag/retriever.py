@@ -95,7 +95,10 @@ class Retriever:
         )
 
     def trace_steps(self):
-        """最近一次流水线记下的复盘。还没检索过就是空。"""
+        """最近一次流水线记下的复盘。服务带回来的优先。还没检索过就是空。"""
+        recorded = getattr(self, "recorded_trace", None)
+        if recorded:
+            return recorded
         pipeline = self._pipeline
         if pipeline is None:
             return None

@@ -36,6 +36,39 @@ class PassReranker:
         return candidates
 
 
+@pytest.fixture(autouse=True)
+def _scripted_tool_call(monkeypatch):
+    """普通提问的函数调用默认返回当前问句。单测要检查入参时再换掉这一处。"""
+
+    def complete_tool_call(query, *, tools, tool_choice):
+        del tool_choice
+        names = [getattr(item, "name", "") for item in tools]
+        if "lookup_knowledge" in names:
+            return [{"name": "lookup_knowledge", "arguments": {}}]
+        return [{"name": "rag_retrieve", "arguments": {"query": query}}]
+
+    monkeypatch.setattr("rag.agent.complete_tool_call", complete_tool_call)
+    _stub_mcp_client(monkeypatch)
+
+
+def _stub_mcp_client(monkeypatch):
+    """提问用例走宿主桩。桩按这次请求的检索器返回，不启动 MCP 服务。"""
+    from rag.mcp_host import local_call_tool
+    from rag.mcp_server import COMPARE_DESCRIPTION, RAG_DESCRIPTION
+
+    def list_tools():
+        return [
+            {"name": "rag_retrieve", "description": RAG_DESCRIPTION},
+            {"name": "compare_points", "description": COMPARE_DESCRIPTION},
+        ]
+
+    def call_tool(name, arguments, *, kb_id, user_id, scope):
+        return local_call_tool(name, arguments, kb_id=kb_id, user_id=user_id, scope=scope)
+
+    monkeypatch.setattr("rag.mcp_host.list_tools", list_tools)
+    monkeypatch.setattr("rag.mcp_host.call_tool", call_tool)
+
+
 @pytest.fixture(scope="module")
 def engine():
     try:
@@ -123,13 +156,15 @@ def test_empty_retrieval_does_not_call_the_model():
             return Tool()
 
     generated = agent_answerer(Retriever(), "这里什么都没有", [{"role": "user", "content": "口令 ALPHA"}])
-    text = next(generated)
+    pieces = []
     try:
-        next(generated)
-        result = {}
+        while True:
+            pieces.append(next(generated))
     except StopIteration as stop:
         result = stop.value
+    text = "".join(piece for piece in pieces if isinstance(piece, str))
     assert "未找到" in text
+    assert {"status": "未找到"} in pieces
     assert result["not_found"] is True
     assert result["sources"] == []
 
@@ -703,26 +738,30 @@ def test_query_trace_records_hit_miss_and_keeps_kbs_apart(engine):
         assert left == 0
         assert client.get(f"/api/knowledge-bases/{kb_a}/sessions/{session_id}").status_code == 404
 
-        class ExplodingAgent:
-            def __init__(self, *args, **kwargs):
-                raise AssertionError("未命中仍调用了回答模型")
-
         import rag.agent
-        original = rag.agent.Agent
-        rag.agent.Agent = ExplodingAgent
+        original_compose = rag.agent.compose_answer
+
+        def explode(query, history, tool_output):
+            del query, history, tool_output
+            raise AssertionError("未命中仍调用了回答模型")
+
+        rag.agent.compose_answer = explode
         try:
             generated = agent_answerer(type("R", (), {
                 "to_tool": lambda self, **kwargs: type("T", (), {
                     "invoke": lambda self, payload: '{"not_found": true, "message": "知识库中未找到与问题相关的内容"}'
                 })(),
             })(), "库里没有的规定", [])
-            assert "未找到" in next(generated)
+            pieces = []
             try:
-                next(generated)
+                while True:
+                    pieces.append(next(generated))
             except StopIteration as stop:
                 assert stop.value["not_found"] is True
+            assert "未找到" in "".join(piece for piece in pieces if isinstance(piece, str))
+            assert {"status": "未找到"} in pieces
         finally:
-            rag.agent.Agent = original
+            rag.agent.compose_answer = original_compose
     finally:
         config.retrieve.top_k = previous_k
         _wipe(engine, user_id)
@@ -1392,23 +1431,15 @@ def test_two_current_documents_are_cited_in_separate_segments(engine, monkeypatc
 
     calls = {"model": 0}
 
-    class StubAgent:
-        def __init__(self, retriever, include_sim_tools=False):
-            assert include_sim_tools is False
-            self.retriever = retriever
+    def compose_answer(query, history, tool_output):
+        del query, history
+        calls["model"] += 1
+        data = json.loads(tool_output)
+        assert list(data[0]) == ["content", "metadata", "score", "id", "source"]
+        yield "命中"
+        return {"answer": "命中", "sources": sources_from_tool_output(tool_output), "not_found": False}
 
-        def answer_stream(self, query, history=None):
-            del history
-            calls["model"] += 1
-            tool = self.retriever.to_tool()
-            assert tool.name == "rag_retrieve"
-            raw = tool.invoke({"query": query})
-            data = json.loads(raw)
-            assert list(data[0]) == ["content", "metadata", "score", "id", "source"]
-            yield "命中"
-            return {"answer": "命中", "sources": sources_from_tool_output(raw), "not_found": False}
-
-    monkeypatch.setattr("rag.api.Agent", StubAgent)
+    monkeypatch.setattr("rag.agent.compose_answer", compose_answer)
     with Session(engine) as session:
         user = AppUser(name="segment-owner")
         session.add(user)
@@ -1523,18 +1554,13 @@ def test_conflicting_current_documents_are_quoted_side_by_side(engine, monkeypat
 
     calls = {"model": 0}
 
-    class StubAgent:
-        def __init__(self, retriever, include_sim_tools=False):
-            assert include_sim_tools is False
-            self.retriever = retriever
+    def compose_answer(query, history, tool_output):
+        del query, history, tool_output
+        calls["model"] += 1
+        yield "命中"
+        return {"answer": "命中", "sources": [], "not_found": False}
 
-        def answer_stream(self, query, history=None):
-            del query, history
-            calls["model"] += 1
-            yield "命中"
-            return {"answer": "命中", "sources": [], "not_found": False}
-
-    monkeypatch.setattr("rag.api.Agent", StubAgent)
+    monkeypatch.setattr("rag.agent.compose_answer", compose_answer)
     with Session(engine) as session:
         user = AppUser(name="conflict-owner")
         session.add(user)
@@ -1860,21 +1886,15 @@ def test_table_code_is_cited_on_its_page_and_txt_has_none(engine, tmp_path, monk
 
     calls = {"model": 0}
 
-    class StubAgent:
-        def __init__(self, retriever, include_sim_tools=False):
-            assert include_sim_tools is False
-            self.retriever = retriever
+    def compose_answer(query, history, tool_output):
+        del query, history
+        calls["model"] += 1
+        data = json.loads(tool_output)
+        assert list(data[0]) == ["content", "metadata", "score", "id", "source"]
+        yield "命中"
+        return {"answer": "命中", "sources": sources_from_tool_output(tool_output), "not_found": False}
 
-        def answer_stream(self, query, history=None):
-            del history
-            calls["model"] += 1
-            raw = self.retriever.to_tool().invoke({"query": query})
-            data = json.loads(raw)
-            assert list(data[0]) == ["content", "metadata", "score", "id", "source"]
-            yield "命中"
-            return {"answer": "命中", "sources": sources_from_tool_output(raw), "not_found": False}
-
-    monkeypatch.setattr("rag.api.Agent", StubAgent)
+    monkeypatch.setattr("rag.agent.compose_answer", compose_answer)
     with Session(engine) as session:
         user = AppUser(name="table-owner")
         session.add(user)
@@ -1989,11 +2009,20 @@ def test_table_code_is_cited_on_its_page_and_txt_has_none(engine, tmp_path, monk
 
 def _retrieval_handoff(steps):
     handoffs = steps.get("handoffs") or []
-    assert len(handoffs) == 1, steps
-    assert handoffs[0]["role"] == "检索专员"
-    assert handoffs[0]["tool"] == "rag_retrieve"
+    retrieval = [item for item in handoffs if item.get("role") == "检索专员"]
+    assert retrieval, steps
+    assert retrieval[0]["tool"] == "rag_retrieve"
     assert all(item.get("role") != "对照专员" for item in handoffs)
-    return handoffs[0]["handed"]
+    handed = retrieval[0]["handed"]
+    if handed == "not_found":
+        assert all(item.get("role") != "核对专员" for item in handoffs)
+    else:
+        checkers = [item for item in handoffs if item.get("role") == "核对专员"]
+        assert len(checkers) == 1, steps
+        assert checkers[0]["tool"] == "check_citation"
+        assert checkers[0]["handed"] == "通过对齐"
+    assert steps.get("status") == "已答复"
+    return handed
 
 
 def test_retrieval_specialist_hands_current_sources_and_skips_compare(engine, tmp_path, monkeypatch):
@@ -2013,22 +2042,16 @@ def test_retrieval_specialist_hands_current_sources_and_skips_compare(engine, tm
 
     calls = {"model": 0}
 
-    class StubAgent:
-        def __init__(self, retriever, include_sim_tools=False):
-            assert include_sim_tools is False
-            self.retriever = retriever
+    def compose_answer(query, history, tool_output):
+        del query, history
+        calls["model"] += 1
+        data = json.loads(tool_output)
+        assert list(data[0]) == ["content", "metadata", "score", "id", "source"]
+        body = "\n".join(item["content"] for item in data)
+        yield body
+        return {"answer": body, "sources": sources_from_tool_output(tool_output), "not_found": False}
 
-        def answer_stream(self, query, history=None):
-            del history
-            calls["model"] += 1
-            raw = self.retriever.to_tool().invoke({"query": query})
-            data = json.loads(raw)
-            assert list(data[0]) == ["content", "metadata", "score", "id", "source"]
-            body = "\n".join(item["content"] for item in data)
-            yield body
-            return {"answer": body, "sources": sources_from_tool_output(raw), "not_found": False}
-
-    monkeypatch.setattr("rag.api.Agent", StubAgent)
+    monkeypatch.setattr("rag.agent.compose_answer", compose_answer)
     with Session(engine) as session:
         user = AppUser(name="retrieval-owner")
         session.add(user)
@@ -2170,21 +2193,15 @@ def test_compare_specialist_lists_stored_differences_without_choosing(engine, tm
 
     calls = {"model": 0}
 
-    class StubAgent:
-        def __init__(self, retriever, include_sim_tools=False):
-            assert include_sim_tools is False
-            self.retriever = retriever
+    def compose_answer(query, history, tool_output):
+        del query, history
+        calls["model"] += 1
+        data = json.loads(tool_output)
+        body = "\n".join(item["content"] for item in data)
+        yield body
+        return {"answer": body, "sources": sources_from_tool_output(tool_output), "not_found": False}
 
-        def answer_stream(self, query, history=None):
-            del history
-            calls["model"] += 1
-            raw = self.retriever.to_tool().invoke({"query": query})
-            data = json.loads(raw)
-            body = "\n".join(item["content"] for item in data)
-            yield body
-            return {"answer": body, "sources": sources_from_tool_output(raw), "not_found": False}
-
-    monkeypatch.setattr("rag.api.Agent", StubAgent)
+    monkeypatch.setattr("rag.agent.compose_answer", compose_answer)
     with Session(engine) as session:
         user = AppUser(name="compare-specialist")
         session.add(user)
@@ -2328,21 +2345,15 @@ def test_version_compare_is_not_stolen_by_a_shorter_name(engine, tmp_path, monke
 
     calls = {"model": 0}
 
-    class StubAgent:
-        def __init__(self, retriever, include_sim_tools=False):
-            assert include_sim_tools is False
-            self.retriever = retriever
+    def compose_answer(query, history, tool_output):
+        del query, history
+        calls["model"] += 1
+        data = json.loads(tool_output)
+        body = "\n".join(item["content"] for item in data)
+        yield body
+        return {"answer": body, "sources": sources_from_tool_output(tool_output), "not_found": False}
 
-        def answer_stream(self, query, history=None):
-            del history
-            calls["model"] += 1
-            raw = self.retriever.to_tool().invoke({"query": query})
-            data = json.loads(raw)
-            body = "\n".join(item["content"] for item in data)
-            yield body
-            return {"answer": body, "sources": sources_from_tool_output(raw), "not_found": False}
-
-    monkeypatch.setattr("rag.api.Agent", StubAgent)
+    monkeypatch.setattr("rag.agent.compose_answer", compose_answer)
     with Session(engine) as session:
         user = AppUser(name="short-name-owner")
         session.add(user)
@@ -2428,21 +2439,15 @@ def test_coordinator_adopts_the_new_version_and_keeps_the_old_out_of_context(eng
 
     calls = {"model": 0}
 
-    class StubAgent:
-        def __init__(self, retriever, include_sim_tools=False):
-            assert include_sim_tools is False
-            self.retriever = retriever
+    def compose_answer(query, history, tool_output):
+        del query, history
+        calls["model"] += 1
+        data = json.loads(tool_output)
+        body = "\n".join(item["content"] for item in data)
+        yield body
+        return {"answer": body, "sources": sources_from_tool_output(tool_output), "not_found": False}
 
-        def answer_stream(self, query, history=None):
-            del history
-            calls["model"] += 1
-            raw = self.retriever.to_tool().invoke({"query": query})
-            data = json.loads(raw)
-            body = "\n".join(item["content"] for item in data)
-            yield body
-            return {"answer": body, "sources": sources_from_tool_output(raw), "not_found": False}
-
-    monkeypatch.setattr("rag.api.Agent", StubAgent)
+    monkeypatch.setattr("rag.agent.compose_answer", compose_answer)
     with Session(engine) as session:
         user = AppUser(name="coordinator-owner")
         session.add(user)
@@ -2497,7 +2502,9 @@ def test_coordinator_adopts_the_new_version_and_keeps_the_old_out_of_context(eng
         ))
         done = next(item for item in adopted if item.get("done"))
         answer = done["answer"]
+        assert done.get("pending") is True
         assert calls["model"] == 0
+        assert all(not item.get("delta") for item in adopted)
         head, tail = answer.split("旧版原来是", 1)
         assert "五天" in head and "三天" not in head and "按新版" in head
         assert "九天" not in answer and "八天" not in answer
@@ -2506,13 +2513,19 @@ def test_coordinator_adopts_the_new_version_and_keeps_the_old_out_of_context(eng
         assert "员工手册.txt" in source and "第2版" in source and "第3章" in source
         assert "第1版" not in source
         steps = _steps(engine, session_id, question)
+        assert steps["status"] == "待确认"
         roles = [item.get("role") for item in steps.get("handoffs") or []]
-        assert roles == ["检索专员", "对照专员"]
+        assert roles == ["检索专员", "对照专员", "核对专员"]
         assert steps["handoffs"][0]["tool"] == "rag_retrieve"
         assert steps["handoffs"][1]["tool"] == "compare_points"
         handed = json.dumps(steps["handoffs"][1]["handed"], ensure_ascii=False)
         assert "三天" in handed and "五天" in handed and "第3章" in handed
         assert all("三天" not in item["content"] for item in steps["context"])
+        stored = client.get(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}"
+        ).json()["messages"]
+        assert [item["role"] for item in stored] == ["user"]
+        assert stored[0]["content"] == question
         with engine.connect() as conn:
             mid_chunks = conn.execute(
                 text("SELECT count(*) FROM chunk WHERE kb_id = :kb"),
@@ -2533,7 +2546,9 @@ def test_coordinator_adopts_the_new_version_and_keeps_the_old_out_of_context(eng
         leave_done = next(item for item in leave if item.get("done"))
         assert "五天" in leave_done["answer"]
         assert "三天" not in leave_done["answer"]
+        assert leave_done.get("pending") is not True
         leave_steps = _steps(engine, session_id, "年假有几天")
+        assert leave_steps.get("status") == "已答复"
         assert all(item.get("role") != "对照专员" for item in leave_steps.get("handoffs") or [])
         assert all("三天" not in item["content"] for item in leave_steps["context"])
 
@@ -2547,6 +2562,7 @@ def test_coordinator_adopts_the_new_version_and_keeps_the_old_out_of_context(eng
             json={"query": question, "document": "考勤制度.txt"},
         ))
         scoped_done = next(item for item in scoped if item.get("done"))
+        assert scoped_done.get("pending") is not True
         assert "打卡" in scoped_done["answer"]
         assert "员工手册" not in scoped_done["answer"]
         assert "三天" not in scoped_done["answer"] and "五天" not in scoped_done["answer"]
@@ -2571,9 +2587,10 @@ def test_handoffs_stay_in_the_trace_and_out_of_the_other_role(engine, tmp_path, 
     from fastapi.testclient import TestClient
 
     from rag.agent import retrieval_specialist
-    from rag.api import create_app, version_differences
+    from rag.api import create_app
     from rag.eval import OverlapReranker
     from rag.ingest import process_next, submit_upload
+    from rag.mcp_host import local_call_tool
     from rag.object_store import LocalObjectStore
 
     question = "新版手册改了年假没有，按新版回答"
@@ -2584,14 +2601,15 @@ def test_handoffs_stay_in_the_trace_and_out_of_the_other_role(engine, tmp_path, 
         seen["retrieve"] = query
         return retrieval_specialist(retriever, query)
 
-    def spy_compare(engine, kb_id, query, scope=None):
-        assert query == question
-        assert scope is None
-        seen["compare"] = query
-        return version_differences(engine, kb_id, query, scope)
+    def call_tool(name, arguments, *, kb_id, user_id, scope):
+        if name == "compare_points":
+            assert arguments["query"] == question
+            assert scope is None
+            seen["compare"] = arguments["query"]
+        return local_call_tool(name, arguments, kb_id=kb_id, user_id=user_id, scope=scope)
 
     monkeypatch.setattr("rag.agent.retrieval_specialist", spy_retrieve)
-    monkeypatch.setattr("rag.api.version_differences", spy_compare)
+    monkeypatch.setattr("rag.mcp_host.call_tool", call_tool)
     with Session(engine) as session:
         user = AppUser(name="handoff-owner")
         session.add(user)
@@ -2645,8 +2663,8 @@ def test_handoffs_stay_in_the_trace_and_out_of_the_other_role(engine, tmp_path, 
         for key in ("recall", "fused", "reranked", "dropped", "context"):
             assert key in steps
         handoffs = steps["handoffs"]
-        assert [item["role"] for item in handoffs] == ["检索专员", "对照专员"]
-        assert [item["tool"] for item in handoffs] == ["rag_retrieve", "compare_points"]
+        assert [item["role"] for item in handoffs] == ["检索专员", "对照专员", "核对专员"]
+        assert [item["tool"] for item in handoffs] == ["rag_retrieve", "compare_points", "check_citation"]
         retrieved = json.dumps(handoffs[0]["handed"], ensure_ascii=False)
         assert "第2版" in retrieved and "第3章" in retrieved
         assert "三天" not in retrieved and "score" not in retrieved
@@ -2675,9 +2693,11 @@ def test_handoffs_stay_in_the_trace_and_out_of_the_other_role(engine, tmp_path, 
                 text("SELECT count(*) FROM version_comparison WHERE kb_id = :kb"),
                 {"kb": kb_id},
             ).scalar()
-        assert [row.role for row in messages] == ["user", "assistant"]
+        assert done.get("pending") is True
+        assert steps.get("status") == "待确认"
+        assert [row.role for row in messages] == ["user"]
         assert messages[0].content == question
-        assert messages[1].content == answer
+        assert "按新版：" not in messages[0].content
         for row in messages:
             assert "检索专员" not in row.content
             assert "对照专员" not in row.content
@@ -2714,7 +2734,7 @@ def test_handoffs_stay_in_the_trace_and_out_of_the_other_role(engine, tmp_path, 
             f"/api/knowledge-bases/{kb_id}/sessions/{reader_session}/traces",
         ).json()
         roles = [item["role"] for item in traces[-1]["steps"]["handoffs"]]
-        assert roles == ["检索专员", "对照专员"]
+        assert roles == ["检索专员", "对照专员", "核对专员"]
     finally:
         _wipe(engine, user_id)
         if reader_id is not None:
@@ -2995,4 +3015,705 @@ def test_reader_role_upload_grant_and_local_globals(engine, tmp_path):
             _wipe(engine, reader_id)
         if created_local and local_id is not None:
             _wipe(engine, local_id)
+
+
+def test_confirm_writes_the_adopted_answer_and_reject_does_not(engine, tmp_path):
+    """确认如果没写入新版、拒绝写出了助手消息、只读也能确认，或确认增加了审计，这个用例会失败。"""
+    from uuid import uuid4
+
+    from fastapi.testclient import TestClient
+
+    from rag.api import create_app
+    from rag.eval import OverlapReranker
+    from rag.ingest import process_next, submit_upload
+    from rag.object_store import LocalObjectStore
+
+    question = "新版手册改了年假没有，按新版回答"
+    with Session(engine) as session:
+        user = AppUser(name=f"confirm-owner-{uuid4().hex[:8]}")
+        outsider = AppUser(name=f"confirm-out-{uuid4().hex[:8]}")
+        session.add_all([user, outsider])
+        session.commit()
+        user_id = user.id
+        outsider_id = outsider.id
+
+    embedder = ScriptedEmbedder()
+    objects = LocalObjectStore(tmp_path)
+    app = create_app(
+        engine, user_id, embedding_model=embedder, reranker=OverlapReranker(), objects=objects,
+    )
+    client = TestClient(app)
+    _login(client, engine, user_id)
+    reader_id = None
+    try:
+        kb_id = client.post("/api/knowledge-bases", json={"name": "确认库"}).json()["id"]
+        roles = client.get(f"/api/knowledge-bases/{kb_id}/roles").json()
+        admin = next(item for item in roles if item["name"] == "管理员")
+        reader_role = next(item for item in roles if item["name"] == "只读")
+        assert "chat:confirm" in admin["permissions"]
+        assert "chat:confirm" not in reader_role["permissions"]
+        assert "compare:save" not in reader_role["permissions"]
+        submit_upload(
+            engine, objects, kb_id, user_id, "员工手册.txt",
+            "第3章 休假\n\n3.1 年假\n\n员工每年年假为三天。".encode(),
+        )
+        submit_upload(
+            engine, objects, kb_id, user_id, "员工手册.txt",
+            "第3章 休假\n\n3.1 年假\n\n员工每年年假为五天。".encode(),
+        )
+        while process_next(engine, objects, embedder):
+            pass
+        session_id = client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions", json={"name": "确认"},
+        ).json()["id"]
+        before_audit = len(_audit_rows(engine, kb_id))
+        done = next(item for item in _events(client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages",
+            json={"query": question},
+        )) if item.get("done"))
+        assert done.get("pending") is True
+        detail = client.get(f"/api/knowledge-bases/{kb_id}/sessions/{session_id}").json()
+        assert [item["role"] for item in detail["messages"]] == ["user"]
+        card = detail["pending"][0]
+        assert "五天" in card["adopt"] and "第3章" in card["adopt"]
+        assert "三天" in card["previous"]
+        assert "第2版" in card["source"] and "第3章" in card["source"]
+        confirmed = client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/traces/{card['id']}/confirm",
+        )
+        assert confirmed.status_code == 200, confirmed.text
+        after = client.get(f"/api/knowledge-bases/{kb_id}/sessions/{session_id}").json()
+        assert after["pending"] == []
+        assistant = next(item for item in after["messages"] if item["role"] == "assistant")
+        assert "五天" in assistant["content"] and "第2版" in assistant["content"]
+        assert "第1版" not in assistant["content"]
+        steps = _steps(engine, session_id, question)
+        assert steps["status"] == "已答复"
+        assert steps["handoffs"][-1]["role"] == "确认人"
+        assert steps["handoffs"][-1]["tool"] == "confirm"
+        assert len(_audit_rows(engine, kb_id)) == before_audit
+
+        again = next(item for item in _events(client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages",
+            json={"query": question},
+        )) if item.get("done"))
+        assert again.get("pending") is True
+        second = client.get(f"/api/knowledge-bases/{kb_id}/sessions/{session_id}").json()["pending"][0]
+        rejected = client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/traces/{second['id']}/reject",
+        )
+        assert rejected.status_code == 200, rejected.text
+        held = client.get(f"/api/knowledge-bases/{kb_id}/sessions/{session_id}").json()
+        assert len([item for item in held["messages"] if item["role"] == "assistant"]) == 1
+        assert held["pending"][0]["id"] == second["id"]
+        rejected_steps = _steps(engine, session_id, question)
+        assert rejected_steps["status"] == "待确认"
+        assert rejected_steps["handoffs"][-1]["tool"] == "reject"
+        assert len(_audit_rows(engine, kb_id)) == before_audit
+        still = client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/traces/{second['id']}/confirm",
+        )
+        assert still.status_code == 200, still.text
+
+        added = client.post(
+            f"/api/knowledge-bases/{kb_id}/members",
+            json={"name": f"确认只读-{uuid4().hex[:6]}", "role": "只读"},
+        )
+        assert added.status_code == 200
+        reader_id = added.json()["user_id"]
+        reader = TestClient(app)
+        _login(reader, engine, reader_id)
+        reader_session = reader.post(
+            f"/api/knowledge-bases/{kb_id}/sessions", json={"name": "只读确认"},
+        ).json()["id"]
+        reader_done = next(item for item in _events(reader.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{reader_session}/messages",
+            json={"query": question},
+        )) if item.get("done"))
+        assert reader_done.get("pending") is True
+        reader_card = reader.get(
+            f"/api/knowledge-bases/{kb_id}/sessions/{reader_session}",
+        ).json()["pending"][0]
+        denied = reader.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{reader_session}/traces/{reader_card['id']}/confirm",
+        )
+        assert denied.status_code == 403
+        assert denied.json()["detail"] == "没有这项权限"
+        assert reader.get(
+            f"/api/knowledge-bases/{kb_id}/sessions/{reader_session}",
+        ).json()["messages"][-1]["role"] == "user"
+        outsider = TestClient(app)
+        _login(outsider, engine, outsider_id)
+        missing = outsider.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{reader_session}/traces/{reader_card['id']}/confirm",
+        )
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "知识库不存在"
+        roles = client.get(f"/api/knowledge-bases/{kb_id}/roles").json()
+        reader_role = next(item for item in roles if item["name"] == "只读")
+        updated = client.put(
+            f"/api/knowledge-bases/{kb_id}/roles/{reader_role['id']}",
+            json={"permissions": reader_role["permissions"] + ["chat:confirm"]},
+        )
+        assert updated.status_code == 200
+        allowed = reader.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{reader_session}/traces/{reader_card['id']}/confirm",
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert "五天" in reader.get(
+            f"/api/knowledge-bases/{kb_id}/sessions/{reader_session}",
+        ).json()["messages"][-1]["content"]
+        assert reader.post(
+            f"/api/knowledge-bases/{kb_id}/documents",
+            files={"file": ("note.txt", "不能上传".encode(), "text/plain")},
+        ).status_code == 403
+        assert reader.put(
+            f"/api/knowledge-bases/{kb_id}/roles/{reader_role['id']}",
+            json={"permissions": reader_role["permissions"]},
+        ).status_code == 403
+    finally:
+        _wipe(engine, user_id)
+        _wipe(engine, outsider_id)
+        if reader_id is not None:
+            _wipe(engine, reader_id)
+
+
+def test_ordinary_retrieval_comes_from_the_model_and_rules_do_not(engine, tmp_path, monkeypatch):
+    """普通提问如果不是模型发出的 rag_retrieve，或对照和按新版被模型改判，这个用例会失败。"""
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    from config import config
+    import rag.agent as agent_module
+    import rag.sim_tools as sim_tools
+    from rag.api import create_app
+    from rag.eval import OverlapReranker
+    from rag.ingest import process_next, submit_upload
+    from rag.object_store import LocalObjectStore
+
+    calls = {"tool": [], "answer": 0, "sim": 0}
+
+    def complete_tool_call(query, *, tools, tool_choice):
+        names = [getattr(item, "name", "") for item in tools]
+        calls["tool"].append({"query": query, "tools": names, "tool_choice": tool_choice})
+        if names == ["lookup_knowledge", "skip_lookup"]:
+            assert tool_choice == "required"
+            return [{"name": "lookup_knowledge", "arguments": {}}]
+        assert names == ["rag_retrieve"]
+        assert tool_choice == "rag_retrieve"
+        assert "不该" in (getattr(tools[0], "description", "") or "")
+        return [{"name": "rag_retrieve", "arguments": {"query": query}}]
+
+    def compose_answer(query, history, tool_output):
+        del query, history
+        calls["answer"] += 1
+        data = json.loads(tool_output)
+        body = "\n".join(item["content"] for item in data)
+        yield body
+        return {"answer": body, "sources": [], "not_found": False}
+
+    def reject_sim(*args, **kwargs):
+        del args, kwargs
+        calls["sim"] += 1
+        raise AssertionError("采购工具被调用")
+
+    monkeypatch.setattr(agent_module, "complete_tool_call", complete_tool_call, raising=False)
+    monkeypatch.setattr(agent_module, "compose_answer", compose_answer, raising=False)
+    monkeypatch.setattr(sim_tools, "query_material", reject_sim)
+    with Session(engine) as session:
+        user = AppUser(name="tool-call-owner")
+        session.add(user)
+        session.commit()
+        user_id = user.id
+
+    embedder = ScriptedEmbedder()
+    objects = LocalObjectStore(tmp_path)
+    app = create_app(
+        engine, user_id, embedding_model=embedder, reranker=OverlapReranker(), objects=objects,
+    )
+    client = TestClient(app)
+    _login(client, engine, user_id)
+    frozen = (
+        config.recall.top_k,
+        config.rerank.candidate_k,
+        config.filter.min_score,
+        config.filter.fallback_top_k,
+        config.retrieve.top_k,
+    )
+    root = Path(__file__).resolve().parent
+    try:
+        kb_id = client.post("/api/knowledge-bases", json={"name": "函数调用"}).json()["id"]
+        submit_upload(
+            engine, objects, kb_id, user_id, "员工手册.txt",
+            (root / "samples" / "handbook-v1.txt").read_bytes(),
+        )
+        submit_upload(
+            engine, objects, kb_id, user_id, "员工手册.txt",
+            (root / "samples" / "handbook-v2.txt").read_bytes(),
+        )
+        submit_upload(
+            engine, objects, kb_id, user_id, "甲说明.txt",
+            "编码 PHASE7SEG 在甲说明。".encode(),
+        )
+        submit_upload(
+            engine, objects, kb_id, user_id, "乙说明.txt",
+            "编码 PHASE7SEG 在乙说明。".encode(),
+        )
+        while process_next(engine, objects, embedder):
+            pass
+        session_id = client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions", json={"name": "函数调用"},
+        ).json()["id"]
+
+        leave = _events(client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages",
+            json={"query": "年假有几天"},
+        ))
+        leave_done = next(item for item in leave if item.get("done"))
+        assert calls["tool"][:2] == [
+            {
+                "query": "年假有几天",
+                "tools": ["lookup_knowledge", "skip_lookup"],
+                "tool_choice": "required",
+            },
+            {
+                "query": "年假有几天",
+                "tools": ["rag_retrieve"],
+                "tool_choice": "rag_retrieve",
+            },
+        ]
+        assert calls["answer"] == 1
+        assert "五天" in leave_done["answer"]
+        assert "三天" not in leave_done["answer"]
+        assert leave_done.get("pending") is not True
+        leave_steps = _steps(engine, session_id, "年假有几天")
+        retrieval = next(item for item in leave_steps["handoffs"] if item["role"] == "检索专员")
+        assert retrieval["tool"] == "rag_retrieve"
+        assert retrieval["by"] == "模型"
+        assert retrieval["executed"] is True
+        assert retrieval["arguments"] == {"query": "年假有几天", "top_k": 5}
+        assert all(item["role"] != "对照专员" for item in leave_steps["handoffs"])
+        assert leave_steps["status"] == "已答复"
+        assert all("三天" not in item["content"] for item in leave_steps["context"])
+
+        before_rules = len(calls["tool"])
+        before_answer = calls["answer"]
+        compared = _events(client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages",
+            json={"query": "对照员工手册的两个版本"},
+        ))
+        compared_done = next(item for item in compared if item.get("done"))
+        assert len(calls["tool"]) == before_rules
+        assert calls["answer"] == before_answer
+        assert "三天" in compared_done["answer"] and "五天" in compared_done["answer"]
+        compared_steps = _steps(engine, session_id, "对照员工手册的两个版本")
+        assert [item["role"] for item in compared_steps["handoffs"]] == ["检索专员", "对照专员", "核对专员"]
+        assert all(item["by"] == "规则" and item["executed"] is True for item in compared_steps["handoffs"])
+        assert compared_steps["status"] == "已答复"
+
+        adopted = _events(client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages",
+            json={"query": "新版手册改了年假没有，按新版回答"},
+        ))
+        adopted_done = next(item for item in adopted if item.get("done"))
+        assert adopted_done.get("pending") is True
+        assert len(calls["tool"]) == before_rules
+        adopted_steps = _steps(engine, session_id, "新版手册改了年假没有，按新版回答")
+        assert [item["role"] for item in adopted_steps["handoffs"]] == ["检索专员", "对照专员", "核对专员"]
+        assert [item["tool"] for item in adopted_steps["handoffs"]] == [
+            "rag_retrieve", "compare_points", "check_citation",
+        ]
+        assert all(item["by"] == "规则" and item["executed"] is True for item in adopted_steps["handoffs"])
+        assert adopted_steps["status"] == "待确认"
+
+        missing = _events(client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages",
+            json={"query": "年假有几天", "tag": "没有这个标签"},
+        ))
+        missing_done = next(item for item in missing if item.get("done"))
+        assert missing_done["not_found"] is True
+        assert "未找到" in missing_done["answer"]
+        assert calls["answer"] == before_answer
+        assert calls["tool"][-1]["query"] == "年假有几天"
+        missing_steps = _steps(engine, session_id, "年假有几天")
+        retrieval = next(item for item in missing_steps["handoffs"] if item["role"] == "检索专员")
+        assert retrieval["by"] == "模型"
+        assert retrieval["handed"] == "not_found"
+        assert all(item["role"] != "核对专员" for item in missing_steps["handoffs"])
+        assert missing_steps["status"] == "已答复"
+
+        segmented_answer = calls["answer"]
+        segmented = _events(client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages",
+            json={"query": "PHASE7SEG"},
+        ))
+        segmented_done = next(item for item in segmented if item.get("done"))
+        assert "PHASE7SEG" in segmented_done["answer"]
+        assert calls["answer"] == segmented_answer
+        assert calls["tool"][-1]["query"] == "PHASE7SEG"
+        assert len(calls["tool"]) == before_rules + 4
+        assert calls["sim"] == 0
+        assert frozen == (
+            config.recall.top_k,
+            config.rerank.candidate_k,
+            config.filter.min_score,
+            config.filter.fallback_top_k,
+            config.retrieve.top_k,
+        )
+    finally:
+        _wipe(engine, user_id)
+
+
+def test_calls_outside_the_allow_list_are_not_executed(engine, tmp_path, monkeypatch):
+    """允许列表之外的调用如果被执行、夹带库名仍去检索，或第二条检索也执行，这个用例会失败。"""
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    import rag.sim_tools as sim_tools
+    from rag.api import create_app
+    from rag.eval import OverlapReranker
+    from rag.ingest import process_next, submit_upload
+    from rag.object_store import LocalObjectStore
+
+    calls = {"answer": 0, "sim": 0, "rules": 0}
+
+    def complete_tool_call(query, *, tools, tool_choice):
+        del tool_choice
+        names = [getattr(item, "name", "") for item in tools]
+        if "lookup_knowledge" in names:
+            if "按新版回答" in query or "对照" in query:
+                calls["rules"] += 1
+            return [{"name": "lookup_knowledge", "arguments": {}}]
+        if query == "年假有几天":
+            return [
+                {"name": "rag_retrieve", "arguments": {"query": query}},
+                {"name": "query_material", "arguments": {"material_code": "ABC"}},
+            ]
+        if query == "两条检索":
+            return [
+                {"name": "rag_retrieve", "arguments": {"query": "年假有几天"}},
+                {"name": "rag_retrieve", "arguments": {"query": "另一句"}},
+            ]
+        if query == "夹带库名":
+            return [{
+                "name": "rag_retrieve",
+                "arguments": {"query": "年假有几天", "库名": "别的库"},
+            }]
+        if query == "坏的条数":
+            return [{"name": "rag_retrieve", "arguments": {"query": "年假有几天", "top_k": "很多"}}]
+        if query == "点名工具":
+            return [
+                {"name": "compare_points", "arguments": {}},
+                {"name": "confirm", "arguments": {}},
+                {"name": "reject", "arguments": {}},
+                {"name": "check_citation", "arguments": {}},
+            ]
+        if "按新版回答" in query or "对照" in query:
+            calls["rules"] += 1
+            return [{"name": "query_material", "arguments": {}}]
+        return [{"name": "query_material", "arguments": {"material_code": "ABC"}}]
+
+    def compose_answer(query, history, tool_output):
+        del query, history
+        calls["answer"] += 1
+        data = json.loads(tool_output)
+        body = "\n".join(item["content"] for item in data)
+        yield body
+        return {"answer": body, "sources": [], "not_found": False}
+
+    def reject_sim(*args, **kwargs):
+        del args, kwargs
+        calls["sim"] += 1
+        raise AssertionError("采购工具被调用")
+
+    monkeypatch.setattr("rag.agent.complete_tool_call", complete_tool_call)
+    monkeypatch.setattr("rag.agent.compose_answer", compose_answer)
+    for name in (
+        "query_material",
+        "query_material_price",
+        "query_supplier",
+        "create_quotation_request",
+        "create_purchase_order",
+        "list_purchase_orders",
+    ):
+        monkeypatch.setattr(getattr(sim_tools, name), "func", reject_sim)
+
+    with Session(engine) as session:
+        user = AppUser(name="allow-list-owner")
+        session.add(user)
+        session.commit()
+        user_id = user.id
+
+    embedder = ScriptedEmbedder()
+    objects = LocalObjectStore(tmp_path)
+    app = create_app(
+        engine, user_id, embedding_model=embedder, reranker=OverlapReranker(), objects=objects,
+    )
+    client = TestClient(app)
+    _login(client, engine, user_id)
+    root = Path(__file__).resolve().parent
+    try:
+        kb_id = client.post("/api/knowledge-bases", json={"name": "允许列表"}).json()["id"]
+        submit_upload(
+            engine, objects, kb_id, user_id, "员工手册.txt",
+            (root / "samples" / "handbook-v1.txt").read_bytes(),
+        )
+        submit_upload(
+            engine, objects, kb_id, user_id, "员工手册.txt",
+            (root / "samples" / "handbook-v2.txt").read_bytes(),
+        )
+        while process_next(engine, objects, embedder):
+            pass
+        with engine.connect() as conn:
+            before_chunks = conn.execute(
+                text("SELECT count(*) FROM chunk WHERE kb_id = :kb"),
+                {"kb": kb_id},
+            ).scalar()
+        before_audit = len(_audit_rows(engine, kb_id))
+        session_id = client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions", json={"name": "允许列表"},
+        ).json()["id"]
+
+        def ask(query):
+            done = next(item for item in _events(client.post(
+                f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages",
+                json={"query": query},
+            )) if item.get("done"))
+            return done, _steps(engine, session_id, query)
+
+        leave, leave_steps = ask("年假有几天")
+        assert "五天" in leave["answer"] and "三天" not in leave["answer"]
+        assert "query_material" not in leave["answer"] and "{" not in leave["answer"]
+        assert calls["sim"] == 0
+        retrieval = [item for item in leave_steps["handoffs"] if item["role"] == "检索专员"]
+        assert [item["tool"] for item in retrieval[:2]] == ["rag_retrieve", "query_material"]
+        assert retrieval[0]["executed"] is True
+        assert retrieval[1]["executed"] is False
+        assert retrieval[1]["handed"].startswith("工具不在这一步的允许列表里")
+        assert all(item["role"] != "对照专员" for item in leave_steps["handoffs"])
+
+        paired, paired_steps = ask("两条检索")
+        assert "五天" in paired["answer"]
+        second = [item for item in paired_steps["handoffs"] if item["role"] == "检索专员"][1]
+        assert second["tool"] == "rag_retrieve"
+        assert second["executed"] is False
+        assert second["handed"] == "本阶段不并行检索"
+
+        blocked, blocked_steps = ask("夹带库名")
+        assert blocked["answer"] == "这次工具调用没有执行。"
+        assert blocked["not_found"] is False
+        assert blocked.get("pending") is not True
+        assert "别的库" not in blocked["answer"] and "库名" not in blocked["answer"]
+        assert calls["answer"] == 2
+        assert blocked_steps["status"] == "已答复"
+        blocked_call = next(item for item in blocked_steps["handoffs"] if item["role"] == "检索专员")
+        assert blocked_call["executed"] is False
+        assert blocked_call["handed"] == "参数里有未声明的字段"
+        assert blocked_call["arguments"]["库名"] == "别的库"
+        assert all(item["role"] != "核对专员" for item in blocked_steps["handoffs"])
+        assert blocked_steps["context"] == []
+
+        bad_k, bad_steps = ask("坏的条数")
+        assert bad_k["answer"] == "这次工具调用没有执行。"
+        bad_call = next(item for item in bad_steps["handoffs"] if item["role"] == "检索专员")
+        assert bad_call["executed"] is False
+        # 条数不是整数属于「条数越界」，和「夹带别的键」分开报。
+        assert bad_call["handed"] == "条数不在允许范围"
+        assert all(item["role"] != "核对专员" for item in bad_steps["handoffs"])
+
+        named, named_steps = ask("点名工具")
+        assert named["answer"] == "这次工具调用没有执行。"
+        named_calls = [item for item in named_steps["handoffs"] if item["role"] == "检索专员"]
+        assert [item["tool"] for item in named_calls] == [
+            "compare_points", "confirm", "reject", "check_citation",
+        ]
+        assert all(
+            item["handed"].startswith("工具不在这一步的允许列表里") for item in named_calls
+        )
+        assert named_steps["status"] == "已答复"
+
+        only_sim, _only_steps = ask("只点采购")
+        assert only_sim["answer"] == "这次工具调用没有执行。"
+        assert only_sim["not_found"] is False
+
+        before_rules = calls["rules"]
+        adopted, adopted_steps = ask("新版手册改了年假没有，按新版回答")
+        assert calls["rules"] == before_rules
+        assert adopted.get("pending") is True
+        assert adopted_steps["status"] == "待确认"
+        assert [item["role"] for item in adopted_steps["handoffs"]] == ["检索专员", "对照专员", "核对专员"]
+
+        with engine.connect() as conn:
+            after_chunks = conn.execute(
+                text("SELECT count(*) FROM chunk WHERE kb_id = :kb"),
+                {"kb": kb_id},
+            ).scalar()
+        assert after_chunks == before_chunks
+        assert len(_audit_rows(engine, kb_id)) == before_audit
+        assert calls["sim"] == 0
+    finally:
+        _wipe(engine, user_id)
+
+
+def test_coordinator_chooses_lookup_or_skip_before_retrieval(engine, tmp_path, monkeypatch):
+    """协调者如果没先选择、跳过仍去检索，或两个都选时写成没查知识库，这个用例会失败。"""
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    from rag.api import create_app
+    from rag.eval import OverlapReranker
+    from rag.ingest import process_next, submit_upload
+    from rag.object_store import LocalObjectStore
+
+    calls = {"seen": [], "answer": 0}
+
+    def complete_tool_call(query, *, tools, tool_choice):
+        names = [getattr(item, "name", "") for item in tools]
+        calls["seen"].append({"query": query, "tools": names, "tool_choice": tool_choice})
+        if names == ["lookup_knowledge", "skip_lookup"]:
+            assert "rag_retrieve" not in names
+            descriptions = " ".join(getattr(item, "description", "") or "" for item in tools)
+            assert "已入库" in descriptions and "寒暄" in descriptions
+            if query == "你好":
+                return [{"name": "skip_lookup", "arguments": {}}]
+            if query == "两个都选":
+                return [
+                    {"name": "lookup_knowledge", "arguments": {}},
+                    {"name": "skip_lookup", "arguments": {}},
+                ]
+            if query == "只回正文":
+                return []
+            return [{"name": "lookup_knowledge", "arguments": {}}]
+        return [{"name": "rag_retrieve", "arguments": {"query": query}}]
+
+    def compose_answer(query, history, tool_output):
+        del query, history
+        calls["answer"] += 1
+        data = json.loads(tool_output)
+        body = "\n".join(item["content"] for item in data)
+        yield body
+        return {"answer": body, "sources": [], "not_found": False}
+
+    monkeypatch.setattr("rag.agent.complete_tool_call", complete_tool_call)
+    monkeypatch.setattr("rag.agent.compose_answer", compose_answer)
+    with Session(engine) as session:
+        user = AppUser(name="coordinator-choice")
+        session.add(user)
+        session.commit()
+        user_id = user.id
+
+    embedder = ScriptedEmbedder()
+    objects = LocalObjectStore(tmp_path)
+    app = create_app(
+        engine, user_id, embedding_model=embedder, reranker=OverlapReranker(), objects=objects,
+    )
+    client = TestClient(app)
+    _login(client, engine, user_id)
+    root = Path(__file__).resolve().parent
+    try:
+        kb_id = client.post("/api/knowledge-bases", json={"name": "协调选择"}).json()["id"]
+        submit_upload(
+            engine, objects, kb_id, user_id, "员工手册.txt",
+            (root / "samples" / "handbook-v1.txt").read_bytes(),
+        )
+        submit_upload(
+            engine, objects, kb_id, user_id, "员工手册.txt",
+            (root / "samples" / "handbook-v2.txt").read_bytes(),
+        )
+        while process_next(engine, objects, embedder):
+            pass
+        with engine.connect() as conn:
+            before_chunks = conn.execute(
+                text("SELECT count(*) FROM chunk WHERE kb_id = :kb"),
+                {"kb": kb_id},
+            ).scalar()
+        session_id = client.post(
+            f"/api/knowledge-bases/{kb_id}/sessions", json={"name": "协调选择"},
+        ).json()["id"]
+
+        def ask(query, **extra):
+            done = next(item for item in _events(client.post(
+                f"/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages",
+                json={"query": query, **extra},
+            )) if item.get("done"))
+            return done, _steps(engine, session_id, query)
+
+        leave, leave_steps = ask("年假有几天")
+        assert calls["seen"][:2] == [
+            {
+                "query": "年假有几天",
+                "tools": ["lookup_knowledge", "skip_lookup"],
+                "tool_choice": "required",
+            },
+            {
+                "query": "年假有几天",
+                "tools": ["rag_retrieve"],
+                "tool_choice": "rag_retrieve",
+            },
+        ]
+        assert calls["answer"] == 1
+        assert "五天" in leave["answer"] and "三天" not in leave["answer"]
+        assert [item["role"] for item in leave_steps["handoffs"][:2]] == ["协调者", "检索专员"]
+        assert leave_steps["handoffs"][0]["tool"] == "lookup_knowledge"
+        assert leave_steps["handoffs"][0]["by"] == "模型"
+        assert leave_steps["handoffs"][0]["executed"] is True
+        assert leave_steps["handoffs"][1]["tool"] == "rag_retrieve"
+        assert all(item["role"] != "对照专员" for item in leave_steps["handoffs"])
+
+        skipped, skipped_steps = ask("你好")
+        assert skipped["answer"] == "这句没有查知识库。"
+        assert skipped["not_found"] is False
+        assert calls["answer"] == 1
+        assert all(item["role"] != "检索专员" for item in skipped_steps["handoffs"])
+        assert all(item["role"] != "核对专员" for item in skipped_steps["handoffs"])
+        assert skipped_steps["handoffs"][0]["role"] == "协调者"
+        assert skipped_steps["handoffs"][0]["tool"] == "skip_lookup"
+        assert skipped_steps["handoffs"][0]["by"] == "模型"
+        assert skipped_steps["status"] == "已答复"
+        with engine.connect() as conn:
+            after_skip = conn.execute(
+                text("SELECT count(*) FROM chunk WHERE kb_id = :kb"),
+                {"kb": kb_id},
+            ).scalar()
+        assert after_skip == before_chunks
+
+        both, both_steps = ask("两个都选")
+        assert both["answer"] == "这次工具调用没有执行。"
+        assert "这句没有查知识库" not in both["answer"]
+        assert calls["answer"] == 1
+        assert all(item["role"] != "检索专员" for item in both_steps["handoffs"])
+        assert both_steps["context"] == []
+
+        prose, prose_steps = ask("只回正文")
+        assert prose["answer"] == "这次工具调用没有执行。"
+        assert "五天" not in prose["answer"]
+        assert calls["answer"] == 1
+        assert all(item["role"] != "检索专员" for item in prose_steps["handoffs"])
+
+        missing, missing_steps = ask("年假有几天", tag="没有这个标签")
+        assert missing["not_found"] is True
+        assert "未找到" in missing["answer"]
+        assert "这句没有查知识库" not in missing["answer"]
+        assert calls["answer"] == 1
+        retrieval = next(item for item in missing_steps["handoffs"] if item["role"] == "检索专员")
+        assert retrieval["handed"] == "not_found"
+        assert all(item["role"] != "核对专员" for item in missing_steps["handoffs"])
+
+        seen_before_rules = len(calls["seen"])
+        compared, compared_steps = ask("对照员工手册的两个版本")
+        assert len(calls["seen"]) == seen_before_rules
+        assert "三天" in compared["answer"] and "五天" in compared["answer"]
+        assert all(item["by"] == "规则" for item in compared_steps["handoffs"])
+
+        adopted, adopted_steps = ask("新版手册改了年假没有，按新版回答")
+        assert len(calls["seen"]) == seen_before_rules
+        assert adopted.get("pending") is True
+        assert adopted_steps["status"] == "待确认"
+        assert all(item["by"] == "规则" and item["executed"] is True for item in adopted_steps["handoffs"])
+        assert [item["role"] for item in adopted_steps["handoffs"]] == ["检索专员", "对照专员", "核对专员"]
+    finally:
+        _wipe(engine, user_id)
 

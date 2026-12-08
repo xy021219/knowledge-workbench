@@ -7,6 +7,7 @@ import {
   listDocuments,
   listJobs,
   removeDocumentTag,
+  retryJob,
   retryJobs,
   uploadDocument,
 } from "../api";
@@ -131,6 +132,17 @@ async function retry() {
   }
 }
 
+async function retryOne(jobId) {
+  error.value = "";
+  try {
+    await retryJob(workspace.kbId, jobId);
+    notice.value = "已重新排队这一条";
+    await loadKb();
+  } catch (exc) {
+    error.value = exc.message;
+  }
+}
+
 watch(() => workspace.kbId, () => {
   documents.value = [];
   jobs.value = [];
@@ -207,7 +219,10 @@ onUnmounted(() => window.clearInterval(timer));
         <tr v-for="item in jobs" :key="item.id">
           <td>{{ item.filename }}</td>
           <td><span class="status" :class="item.status">{{ statusLabel(item.status) }}</span></td>
-          <td>{{ item.error }}</td>
+          <td>
+            {{ item.error }}
+            <button v-if="canRetry && item.status === 'failed'" type="button" @click="retryOne(item.id)">重试</button>
+          </td>
           <td class="mono">{{ item.id }}</td>
         </tr>
         <tr v-if="jobs.length === 0"><td colspan="4" class="muted">没有任务</td></tr>

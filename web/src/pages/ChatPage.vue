@@ -10,13 +10,22 @@ import {
   listDocuments,
   setAnswerMark,
   listSessions,
+  listTraces,
   updateSession,
+  confirmPending,
+  rejectPending,
 } from "../api";
 import { allowed, refreshBases, workspace } from "../kb.js";
+import { alignTraces, answerSegments, conflictSides } from "../trace.js";
 
 const sessions = ref([]);
 const sessionId = ref("");
 const messages = ref([]);
+const traces = ref([]);
+const pendingItems = ref([]);
+const unavailableItems = ref([]);
+const degradedItems = ref([]);
+const statusLine = ref("");
 const draft = ref("");
 const rename = ref("");
 const error = ref("");
@@ -26,6 +35,35 @@ const scopeName = ref("");
 const sending = ref(false);
 let requestId = 0;
 let viewEpoch = 0;
+let abortSend = null;
+
+const STREAM_STATUS = new Set(["正在检索", "正在核对", "未找到", "核对未通过"]);
+
+const alignedTraces = computed(() => alignTraces(messages.value, traces.value));
+
+function sidesOf(item) {
+  if (!item || item.role !== "assistant") return [];
+  return conflictSides(item.content) || [];
+}
+
+function segmentsOf(item, index) {
+  if (!item || item.role !== "assistant") return null;
+  return answerSegments(item.content, alignedTraces.value[index]?.steps);
+}
+
+async function loadTraces(kbId, id, epoch) {
+  if (!kbId || !id) {
+    traces.value = [];
+    return;
+  }
+  try {
+    const rows = await listTraces(kbId, id);
+    if (epoch !== viewEpoch || workspace.kbId !== kbId || sessionId.value !== id) return;
+    traces.value = rows;
+  } catch {
+    if (epoch === viewEpoch && workspace.kbId === kbId && sessionId.value === id) traces.value = [];
+  }
+}
 
 async function loadSessions(preferId = "") {
   const current = ++requestId;
@@ -35,6 +73,11 @@ async function loadSessions(preferId = "") {
     sessions.value = [];
     sessionId.value = "";
     messages.value = [];
+    traces.value = [];
+    pendingItems.value = [];
+    unavailableItems.value = [];
+    degradedItems.value = [];
+    statusLine.value = "";
     return;
   }
   try {
@@ -46,6 +89,11 @@ async function loadSessions(preferId = "") {
     sessionId.value = preferred ? preferId : stillThere ? sessionId.value : listed[0]?.id || "";
     if (!sessionId.value) {
       messages.value = [];
+      traces.value = [];
+      pendingItems.value = [];
+      unavailableItems.value = [];
+      degradedItems.value = [];
+      statusLine.value = "";
       rename.value = "";
       error.value = "";
       return;
@@ -53,8 +101,12 @@ async function loadSessions(preferId = "") {
     const detail = await getSession(kbId, sessionId.value);
     if (current !== requestId || epoch !== viewEpoch || workspace.kbId !== kbId) return;
     messages.value = detail.messages;
+    pendingItems.value = detail.pending || [];
+    unavailableItems.value = detail.unavailable || [];
+    degradedItems.value = detail.degraded || [];
     rename.value = detail.name;
     error.value = "";
+    await loadTraces(kbId, sessionId.value, epoch);
   } catch (exc) {
     if (current === requestId && epoch === viewEpoch && workspace.kbId === kbId) {
       error.value = exc.message;
@@ -68,7 +120,11 @@ async function openSession(id) {
   const detail = await getSession(workspace.kbId, id);
   if (current !== requestId) return;
   messages.value = detail.messages;
+  pendingItems.value = detail.pending || [];
+  unavailableItems.value = detail.unavailable || [];
+  degradedItems.value = detail.degraded || [];
   rename.value = detail.name;
+  await loadTraces(workspace.kbId, id, viewEpoch);
 }
 
 async function addSession() {
@@ -148,6 +204,31 @@ function scopePayload(query) {
   return { query };
 }
 
+async function settlePending(item, action) {
+  error.value = "";
+  try {
+    if (action === "confirm") await confirmPending(workspace.kbId, sessionId.value, item.id);
+    else await rejectPending(workspace.kbId, sessionId.value, item.id);
+  } catch (exc) {
+    // 版本已变时接口拒绝确认：把这句话显示出来，再把卡片按新状态重新读一次。
+    error.value = exc.message;
+  }
+  try {
+    const detail = await getSession(workspace.kbId, sessionId.value);
+    messages.value = detail.messages;
+    pendingItems.value = detail.pending || [];
+    unavailableItems.value = detail.unavailable || [];
+    degradedItems.value = detail.degraded || [];
+    await loadTraces(workspace.kbId, sessionId.value, viewEpoch);
+  } catch (exc) {
+    error.value = exc.message;
+  }
+}
+
+function stop() {
+  abortSend?.abort();
+}
+
 async function send() {
   const query = draft.value.trim();
   if (!query || !sessionId.value || sending.value) return;
@@ -163,7 +244,9 @@ async function send() {
   const kbAtSend = workspace.kbId;
   viewEpoch += 1;
   sending.value = true;
+  statusLine.value = "";
   draft.value = "";
+  abortSend = new AbortController();
   messages.value = [...messages.value, { role: "user", content: query }, { role: "assistant", content: "" }];
   const index = messages.value.length - 1;
   try {
@@ -174,6 +257,7 @@ async function send() {
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        signal: abortSend.signal,
       },
     );
     if (!response.ok) {
@@ -196,8 +280,24 @@ async function send() {
       const event = JSON.parse(line.slice(5).trim());
       if (workspace.kbId !== kbAtSend || sessionId.value !== sid) return;
       const bubble = messages.value[index];
+      if (event.status && STREAM_STATUS.has(event.status)) {
+        statusLine.value = event.status;
+        return;
+      }
+      if (event.pending || event.unavailable || event.degraded || event.done) {
+        statusLine.value = "";
+      }
+      if (event.pending || event.unavailable || event.degraded) {
+        if (bubble && bubble.role === "assistant" && !bubble.id) {
+          messages.value.splice(index, 1);
+        }
+        return;
+      }
       if (!bubble) return;
-      if (event.delta) bubble.content += event.delta;
+      if (event.delta) {
+        statusLine.value = "";
+        bubble.content += event.delta;
+      }
       if (event.done) bubble.content = event.answer || bubble.content;
     };
     while (true) {
@@ -212,13 +312,38 @@ async function send() {
     if (workspace.kbId === kbAtSend && sessionId.value === sid) {
       const detail = await getSession(kbAtSend, sid);
       messages.value = detail.messages;
+      pendingItems.value = detail.pending || [];
+      unavailableItems.value = detail.unavailable || [];
+      degradedItems.value = detail.degraded || [];
+      await loadTraces(kbAtSend, sid, viewEpoch);
     }
     const listed = await listSessions(workspace.kbId);
     if (listed.some((item) => item.id === sid)) sessions.value = listed;
   } catch (exc) {
-    error.value = exc.message;
+    if (exc.name === "AbortError") {
+      statusLine.value = "";
+      const bubble = messages.value[index];
+      if (bubble && bubble.role === "assistant" && !bubble.id) {
+        messages.value.splice(index, 1);
+      }
+      if (workspace.kbId === kbAtSend && sessionId.value === sid) {
+        try {
+          const detail = await getSession(kbAtSend, sid);
+          messages.value = detail.messages;
+          pendingItems.value = detail.pending || [];
+          unavailableItems.value = detail.unavailable || [];
+          degradedItems.value = detail.degraded || [];
+          await loadTraces(kbAtSend, sid, viewEpoch);
+        } catch (reloadError) {
+          error.value = reloadError.message;
+        }
+      }
+    } else {
+      error.value = exc.message;
+    }
   } finally {
     sending.value = false;
+    abortSend = null;
   }
 }
 
@@ -238,6 +363,11 @@ watch(() => workspace.kbId, (id, previous) => {
   sessionId.value = "";
   sessions.value = [];
   messages.value = [];
+  traces.value = [];
+  pendingItems.value = [];
+  unavailableItems.value = [];
+  degradedItems.value = [];
+  statusLine.value = "";
   scopeKind.value = "library";
   scopeName.value = "";
   loadDocuments();
@@ -286,13 +416,66 @@ onMounted(async () => {
       </div>
       <div class="messages">
         <p v-if="!sessionId" class="muted">先新建一个会话。</p>
+        <p v-if="statusLine" class="status-line">{{ statusLine }}</p>
+        <article v-for="item in unavailableItems" :key="item.id" class="unavailable-card">
+          <h2>{{ item.status === '工具执行失败' ? '工具执行失败' : '工具不可用' }}</h2>
+          <p>{{ item.notice }}</p>
+        </article>
+        <article v-for="item in degradedItems" :key="item.id" class="degrade-card">
+          <h2>{{ item.notice }}</h2>
+          <p v-for="(fragment, index) in item.fragments" :key="index">
+            {{ fragment.text }}
+            <span class="degrade-source">来源：{{ fragment.source }}</span>
+          </p>
+        </article>
+        <article
+          v-for="item in pendingItems"
+          :key="item.id"
+          class="pending-card"
+          :class="{ stale: item.stale }"
+        >
+          <h2>{{ item.stale ? '版本已变' : '待确认' }}</h2>
+          <p v-if="item.stale" class="stale-notice">版本已变，请重新提问。</p>
+          <template v-else>
+            <h3>将采用</h3>
+            <p>{{ item.adopt }}</p>
+            <h3>旧版原来是</h3>
+            <p>{{ item.previous }}</p>
+          </template>
+          <p class="pending-source">来源：{{ item.source }}</p>
+          <div v-if="!item.stale && allowed('chat:confirm')" class="pending-actions">
+            <button class="solid" type="button" @click="settlePending(item, 'confirm')">确认</button>
+            <button type="button" @click="settlePending(item, 'reject')">拒绝</button>
+          </div>
+          <p v-else-if="!item.stale" class="muted">当前角色不能确认</p>
+        </article>
         <article
           v-for="(item, index) in messages"
           :key="index"
           class="message"
-          :class="item.role"
+          :class="[item.role, { conflicted: sidesOf(item).length, segmented: segmentsOf(item, index) }]"
         >
-          <div>{{ item.content }}</div>
+          <div v-if="segmentsOf(item, index)" class="segments">
+            <template v-for="(segment, segmentIndex) in segmentsOf(item, index).segments" :key="segmentIndex">
+              <p v-if="segmentIndex > 0 && segmentsOf(item, index).conflict" class="segment-marker">两边不一致。</p>
+              <article class="segment">
+                <h3>{{ segment.title }}</h3>
+                <p>{{ segment.body }}</p>
+                <p v-if="segment.source" class="segment-source">参考来源：{{ segment.source }}</p>
+              </article>
+            </template>
+            <p v-if="segmentsOf(item, index).truncated" class="segment-note">这次只查了前几段</p>
+          </div>
+          <div v-else-if="sidesOf(item).length" class="conflict">
+            <template v-for="(side, sideIndex) in sidesOf(item)" :key="sideIndex">
+              <p v-if="sideIndex > 0" class="conflict-marker">两边不一致。</p>
+              <article class="conflict-side">
+                <p>{{ side.body }}</p>
+                <p class="conflict-source">参考来源：{{ side.source }}</p>
+              </article>
+            </template>
+          </div>
+          <div v-else>{{ item.content }}</div>
           <div v-if="item.role === 'assistant' && item.id && (allowed('chat:mark') || allowed('page:review') || allowed('review:view'))" class="marks">
             <template v-if="allowed('chat:mark')">
               <button
@@ -327,7 +510,10 @@ onMounted(async () => {
           </select>
         </div>
         <textarea v-model="draft" placeholder="向当前知识库提问" />
-        <button type="submit" :disabled="sending || !sessionId || !allowed('chat:ask')">发送</button>
+        <div class="send-row">
+          <button v-if="sending" type="button" @click="stop">停止</button>
+          <button type="submit" :disabled="sending || !sessionId || !allowed('chat:ask')">发送</button>
+        </div>
       </form>
     </section>
   </div>

@@ -19,9 +19,8 @@ LLM API Reranker（精排）模块
 
 import json
 import re
+import threading
 from typing import List
-
-from openai import OpenAI
 
 from config import config
 from .tools import location_str
@@ -59,17 +58,30 @@ class LLMReranker:
     def __init__(self):
         self._client = None
         self._model = None
+        # 每线程一个客户端。和 rag/embedding.py 同一个原因：这个精排器实例
+        # 被 MCP 服务的多个工作线程共用，OpenAI SDK 的连接池不保证跨线程安全。
+        self._local = threading.local()
 
-    def _get_client(self) -> OpenAI:
-        """延迟创建打分 LLM 客户端（RERANK_* 为空时沿用主 LLM 配置）"""
-        if self._client is not None:
-            return self._client
-        self._client = OpenAI(
+    def _get_client(self) -> "OpenAI":
+        """延迟创建打分 LLM 客户端（RERANK_* 为空时沿用主 LLM 配置）
+
+        客户端按线程取。关掉 keep-alive 的理由和嵌入那边一样：线程会被复用，
+        空闲连接会被对端先关掉，复用死连接会报 SSL EOF。
+        """
+        client = getattr(self._local, "client", None)
+        if client is not None:
+            return client
+        import httpx
+        from openai import OpenAI
+
+        client = OpenAI(
             api_key=config.rerank.api_key or config.llm.api_key,
             base_url=config.rerank.base_url or config.llm.base_url,
+            http_client=httpx.Client(limits=httpx.Limits(max_keepalive_connections=0)),
         )
+        self._local.client = client
         self._model = config.rerank.model or config.llm.model
-        return self._client
+        return client
 
     def rerank(self, query: str, candidates: List[SearchResult]) -> List[SearchResult]:
         """对候选片段按"能否回答问题"打分精排

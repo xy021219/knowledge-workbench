@@ -20,6 +20,12 @@ READY = "ready"
 FAILED = "failed"
 
 
+def recognize_page(page_no: int) -> str:
+    """没有文字层时才调用。这一批没有视觉模型，调用即失败。"""
+    del page_no
+    raise RuntimeError("没有识别模型")
+
+
 def submit_upload(engine, objects, kb_id, user_id, filename: str, data: bytes) -> str:
     """保存文件并写入排队任务。这里不做切分，也不做向量化。"""
     kb_id = _uuid(kb_id)

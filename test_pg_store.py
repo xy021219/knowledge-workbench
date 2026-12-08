@@ -197,6 +197,38 @@ def test_lexical_search_survives_a_new_instance(engine):
         _wipe(engine, user_id)
 
 
+def test_a_soft_deleted_document_is_not_a_current_version(engine):
+    """只看 is_current 会把删掉的文档当成当前版。
+
+    删文档是软删（`deleted_at` 置上），各版本切片还在表里、`is_current` 仍为真。
+    若查询只写 `is_current`，已删文档会被算进当前文件名和检索结果——
+    这就是「四个同名文档、三个当前版」那种看起来像「第 2 版被覆盖」的假象。
+    """
+    from rag.agent import current_filenames
+    from rag.compare import _documents
+    from rag.pg_memory import PgMemoryStore  # noqa: F401  （保证模块可导入）
+    from rag.pg_vector_store import PgLexicalStore, PgVectorStore
+
+    user_id, kb_a, _kb_b = _seed(engine, "softdel")
+    try:
+        store = PgVectorStore(kb_a, user_id, engine)
+        store.write_chunks([Chunk("员工每年年假为五天。", {"source": "手册.txt"})], [_vector(11)])
+
+        assert current_filenames(engine, kb_a, None) == ["手册.txt"]
+        # 软删之后：还在库里的文件列表里没有它，检索也查不到。
+        from rag.ingest import delete_document
+
+        delete_document(engine, kb_a, user_id, "手册.txt")
+
+        assert current_filenames(engine, kb_a, None) == []
+        assert _documents(engine, kb_a, None) == []
+        assert store.search(_vector(11), top_k=5) == []
+        assert PgLexicalStore(kb_a, engine).search("年假", top_k=5) == []
+        assert store.count() == 0
+    finally:
+        _wipe(engine, user_id)
+
+
 def test_memory_is_scoped_to_kb_and_reread_after_new_instance(engine):
     """会话如果写成 SQLite 或跨库可读，新实例会丢消息，或另一个库能看见它。"""
     from rag.pg_memory import PgMemoryStore

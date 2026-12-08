@@ -86,6 +86,7 @@ rag-qa-system/
 ├── docker-compose.yml      # 只启动 PostgreSQL（pgvector）
 ├── alembic/                # 数据库迁移
 ├── db/                     # 表模型
+├── docs/                   # 阶段说明和操作手册
 ├── requirements.txt
 ├── rag/
 │   ├── __init__.py         # 公共 API 导出
@@ -129,9 +130,7 @@ pip install -r requirements.txt
 
 ### 2. 配置 API
 
-仓库里没有 `.env`，也不要提交它。把 `.env.example` 复制成 `.env`，填自己的密钥。`api_app.py` 和 worker 会在读取配置前加载这个文件。`AUTH_SECRET` 至少 32 个字符。`LOCAL_PASSWORD` 是第一次启动时 `local` 账号的密码。缺少 `.env` 或里面的登录项时，服务起不来。
-
-示例（与 `.env.example` 相同，把 `sk-xxx` 和密码换成你自己的）：
+在项目根目录创建 `.env`（`api_app.py` 和 worker 会在读取配置前加载；也可以直接改 `config.py` 默认值）：
 
 ```bash
 # ---- 主 LLM（问答生成，任意 OpenAI 兼容服务）----
@@ -190,7 +189,9 @@ cd web && npm run dev
 
 ### 4. 使用流程
 
-1. 打开页面先登录。第一次启动会准备账号 `local`，密码是 `.env` 里的 `LOCAL_PASSWORD`。也可以注册；新注册的人默认不能创建知识库。
+操作步骤的大纲在 `docs/操作说明.md`。后面加功能时改那一份，避免另写一份把现有入口漏掉。
+
+1. 打开页面先登录。第一次启动会准备账号 `local`，密码是上面的 `LOCAL_PASSWORD`。也可以注册；新注册的人默认不能创建知识库。
 2. 知识库页选择或创建库。创建人进入该库的「管理员」。
 3. 文档页上传 PDF / DOCX / TXT / Markdown，看版本和入库任务。同一文件名再次上传是新版本。
 4. 对话页新建会话后提问。回答按段出现；知识库没有命中时标明未找到。提问只检索当前选中的库。复盘页看这一次的召回和移交。
@@ -233,6 +234,26 @@ cd web && npm run dev
 ```
 
 流水线单测使用 stub，不访问模型。库表和接口测试使用单独的 `rag_test`，不会写入开发库。
+
+### 压测与功能回归
+
+```bash
+# 压测：并发 1/5/10/20/50，记录 P50/P95/P99 与吞吐
+.venv/Scripts/python.exe -m bench.load --concurrency 5 --rounds 3 --only ask
+
+# 拆每一步耗时（从 trace 读，按角色归类）
+.venv/Scripts/python.exe -m bench.breakdown
+
+# 按 docs/操作说明.md 的功能清单做接口层回归
+.venv/Scripts/python.exe -m bench.smoke
+
+# 只跑不调模型的项（CI 用）
+.venv/Scripts/python.exe -m bench.smoke --kb <id> --no-model
+```
+
+### CI
+
+`.github/workflows/ci.yml` 三道门：pytest + 前端测试、功能回归、评测计数。全部不需要真实模型密钥——嵌入走 `EMBEDDING_MODE=stub`，精排在这些步骤关掉，问答项跳过。说明见 `docs/CI说明.md`。
 
 ## 技术栈
 

@@ -3,12 +3,15 @@
 采购模拟工具不在这里注册。检索范围是会话所属的知识库。
 """
 
+import asyncio
 import json
 from datetime import datetime, timezone
+
+import anyio
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi_users.exceptions import InvalidPasswordException, InvalidResetPasswordToken
@@ -16,6 +19,7 @@ from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from db.models import (
     AnswerMark,
@@ -25,6 +29,7 @@ from db.models import (
     Document,
     DocumentTag,
     DocumentVersion,
+    IngestionJob,
     KbMember,
     KbRole,
     KbRolePermission,
@@ -36,6 +41,7 @@ from db.models import (
 from rag.authz import (
     ACCOUNT_CREATE,
     CHAT_ASK,
+    CHAT_CONFIRM,
     CHAT_MARK,
     COMPARE_SAVE,
     COMPARE_VIEW,
@@ -46,6 +52,7 @@ from rag.authz import (
     DOC_VIEW,
     GLOBAL_DOMAIN,
     KB_CREATE,
+    KB_DELETE,
     PAGE_CHAT,
     PAGE_COMPARE,
     PAGE_DOCUMENTS,
@@ -75,10 +82,10 @@ from rag.accounts import (
     start_reset,
     user_from_cookie,
 )
-from rag.agent import Agent
-from rag.compare import compare_points, compare_specialist, version_differences
+from rag.compare import compare_points
 from rag.document_loader import DocumentLoader
-from rag.ingest import delete_document, list_jobs, retry_failed, submit_upload
+from rag.ingest import delete_document, list_jobs, retry_failed, retry_job, submit_upload
+from rag.mcp_host import ToolFailed
 from rag.passwords import hash_password
 from rag.pg_memory import PgMemoryStore
 from rag.pg_vector_store import PgLexicalStore, PgVectorStore
@@ -118,6 +125,7 @@ class MarkBody(BaseModel):
 
 MARK_LABELS = {"引用对", "引用错", "不该答"}
 SOURCE_MARKER = "\n\n参考来源："
+STALE_NOTICE = "版本已变，请重新提问。"
 
 
 TAG_NAME_LIMIT = 32
@@ -152,63 +160,77 @@ class GlobalPermissionsBody(BaseModel):
     permissions: list[str]
 
 
+def _tool_failed_result(retriever, exc, ruled: bool) -> dict:
+    """工具内部执行失败时这次提问的返回值。
+
+    状态写「工具执行失败」，前端据此给一块说明，不再停在「正在检索」。
+    不写助手消息，也不当成未找到。
+    """
+    from rag.agent import mark_tool_failed
+
+    mark_tool_failed(
+        retriever,
+        tool=getattr(exc, "tool", "") or "rag_retrieve",
+        by="规则" if ruled else "模型",
+        reason=getattr(exc, "reason", "") or "",
+    )
+    return {
+        "answer": "",
+        "sources": [],
+        "not_found": False,
+        "unavailable": True,
+        "notice": "检索没有完成，工具执行失败。",
+    }
+
+
 def agent_answerer(retriever, query, history):
-    """产品路径：先由检索专员调用检索。没有命中就返回 not_found，不再让模型编答案。"""
-    from rag.agent import adopt_new_version, retrieval_specialist, tool_output_is_not_found
+    """产品路径：编排在图里跑。规则先命中就直接检索，其余提问先由协调者选择。
 
-    raw = retrieval_specialist(retriever, query)
+    检查点写进 PostgreSQL，thread 用 query_trace 那一行的 id。开不了检查点时退回内存版，
+    检索和答复不受影响。
+    """
+    from rag.agent import mark_tool_failed, mark_tool_unavailable
+    from rag.checkpoint import saver_for
+    from rag.orchestrator import run_answer
+
+    ruled = ("按新版回答" in (query or "")) or ("对照" in (query or ""))
     store = getattr(retriever, "vector_store", None)
-    if store is not None and getattr(store, "engine", None) is not None:
-        if "按新版回答" in (query or ""):
-            handoff = version_differences(
-                store.engine,
-                store.kb_id,
-                query,
-                getattr(store, "scope", None),
+    engine = getattr(store, "engine", None)
+    trace_id = getattr(retriever, "trace_id", None)
+    if engine is None or trace_id is None:
+        generated = run_answer(retriever, query, history)
+        try:
+            while True:
+                yield next(generated)
+        except StopIteration as stop:
+            return stop.value
+        except ConnectionError as exc:
+            mark_tool_unavailable(
+                retriever,
+                tool=getattr(exc, "tool", "") or "rag_retrieve",
+                by="规则" if ruled else "模型",
             )
-            if handoff:
-                answer = adopt_new_version(handoff["handed"])
-                handoffs = list(getattr(retriever, "handoffs", []) or [])
-                handoffs.append(handoff)
-                retriever.handoffs = handoffs
-                yield answer
-                return {"answer": answer, "sources": [], "not_found": False}
-        compared = compare_specialist(
-            store.engine,
-            store.kb_id,
-            query,
-            getattr(store, "scope", None),
+            return {"answer": "", "sources": [], "not_found": False, "unavailable": True}
+        except ToolFailed as exc:
+            return _tool_failed_result(retriever, exc, ruled)
+    with saver_for(engine) as saver:
+        generated = run_answer(
+            retriever, query, history, checkpointer=saver, thread_id=trace_id,
         )
-        if compared:
-            answer, handoff = compared
-            handoffs = list(getattr(retriever, "handoffs", []) or [])
-            handoffs.append(handoff)
-            retriever.handoffs = handoffs
-            yield answer
-            return {"answer": answer, "sources": [], "not_found": False}
-
-    if tool_output_is_not_found(raw):
-        message = json.loads(raw).get("message") or "知识库中未找到与问题相关的内容"
-        yield message
-        return {"answer": message, "sources": [], "not_found": True}
-
-    from rag.tools import format_cited_segments, format_table_citation
-
-    try:
-        hits = json.loads(raw)
-    except (TypeError, ValueError):
-        hits = None
-    quoted = format_cited_segments(hits) or format_table_citation(hits)
-    if quoted:
-        yield quoted
-        return {"answer": quoted, "sources": [], "not_found": False}
-
-    generated = Agent(retriever, include_sim_tools=False).answer_stream(query, history=history)
-    try:
-        while True:
-            yield next(generated)
-    except StopIteration as stop:
-        return stop.value or {"answer": "", "sources": [], "not_found": False}
+        try:
+            while True:
+                yield next(generated)
+        except StopIteration as stop:
+            return stop.value
+        except ConnectionError as exc:
+            mark_tool_unavailable(
+                retriever,
+                tool=getattr(exc, "tool", "") or "rag_retrieve",
+                by="规则" if ruled else "模型",
+            )
+            return {"answer": "", "sources": [], "not_found": False, "unavailable": True}
+        except ToolFailed as exc:
+            return _tool_failed_result(retriever, exc, ruled)
 
 
 def create_app(engine, user_id, embedding_model, answerer=None, reranker=None, objects=None) -> FastAPI:
@@ -435,6 +457,47 @@ def create_app(engine, user_id, embedding_model, answerer=None, reranker=None, o
             add_member(session, row.id, user_id, ROLE_ADMIN)
             session.commit()
             return {"id": str(row.id), "name": row.name}
+
+    @app.get("/api/knowledge-bases/{kb_id}/delete-preview")
+    def preview_delete(kb_id: UUID, request: Request):
+        """删之前先看会删掉多少。前端用它做二次确认。"""
+        from rag.kb_delete import kb_counts
+
+        user_id = acting_user_id(request)
+        require_any(kb_id, user_id, KB_DELETE)
+        return {"counts": kb_counts(engine, kb_id)}
+
+    @app.delete("/api/knowledge-bases/{kb_id}")
+    def delete_knowledge_base(
+        kb_id: UUID,
+        request: Request,
+        confirm: str = Query(default=""),
+    ):
+        """物理删除一个库，连带文档、切片、会话、对比。
+
+        **不可恢复。** 必须带 `confirm` 且值等于库名，防止误点。
+        `audit_log` 里这个库的历史保留（kb_id 指向已删的库），另记一条
+        「谁删了哪个库」的全局审计。
+        """
+        from rag.kb_delete import delete_knowledge_base as _delete
+
+        user_id = acting_user_id(request)
+        require_any(kb_id, user_id, KB_DELETE)
+        with Session(engine) as session:
+            row = session.get(KnowledgeBase, kb_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="知识库不存在")
+            name = row.name
+        if (confirm or "").strip() != name:
+            raise HTTPException(
+                status_code=400,
+                detail=f"删除知识库需要确认：confirm 必须等于库名「{name}」",
+            )
+        try:
+            result = _delete(engine, kb_id, user_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="知识库不存在") from None
+        return result
 
     @app.get("/api/knowledge-bases/{kb_id}/members")
     def list_members(kb_id: UUID, request: Request):
@@ -877,6 +940,17 @@ def create_app(engine, user_id, embedding_model, answerer=None, reranker=None, o
         require_any(kb_id, user_id, DOC_RETRY)
         return {"count": retry_failed(engine, kb_id, user_id)}
 
+    @app.post("/api/knowledge-bases/{kb_id}/jobs/{job_id}/retry")
+    def retry_one_job(kb_id: UUID, job_id: UUID, request: Request):
+        user_id = acting_user_id(request)
+        require_any(kb_id, user_id, DOC_RETRY)
+        with Session(engine) as session:
+            job = session.get(IngestionJob, job_id)
+            if job is None or job.kb_id != kb_id:
+                raise HTTPException(status_code=404, detail="任务不存在")
+        retry_job(engine, str(job_id), user_id)
+        return {"status": "queued"}
+
     @app.post("/api/knowledge-bases/{kb_id}/sessions")
     def create_session(kb_id: UUID, body: SessionCreate, request: Request):
         user_id = acting_user_id(request)
@@ -891,6 +965,202 @@ def create_app(engine, user_id, embedding_model, answerer=None, reranker=None, o
         user_id = acting_user_id(request)
         require_any(kb_id, user_id, PAGE_CHAT, CHAT_ASK)
         return [_public_session(item) for item in memory_for(kb_id, user_id).list_sessions()]
+
+    def _pending_for_session(kb_id: UUID, session_id: UUID) -> list[dict]:
+        from rag.agent import pending_from_steps
+
+        with Session(engine) as session:
+            rows = session.scalars(
+                select(QueryTrace)
+                .where(QueryTrace.kb_id == kb_id, QueryTrace.session_id == session_id)
+                .order_by(QueryTrace.created_at, QueryTrace.id)
+            ).all()
+        pending = []
+        for row in rows:
+            card = pending_from_steps(row.steps or {})
+            if card is None:
+                continue
+            pending.append({"id": str(row.id), "query": row.query, **card})
+        return pending
+
+    def _unavailable_for_session(kb_id: UUID, session_id: UUID) -> list[dict]:
+        """工具没有完成检索的那几次提问。
+
+        两种都要给：连不上（「工具不可用」）和工具内部失败（「工具执行失败」）。
+        两者的说明和标题不同，页面按 `status` 显示对应文案。
+        """
+        from rag.agent import FAILED_NOTICE, UNAVAILABLE_NOTICE
+
+        with Session(engine) as session:
+            rows = session.scalars(
+                select(QueryTrace)
+                .where(QueryTrace.kb_id == kb_id, QueryTrace.session_id == session_id)
+                .order_by(QueryTrace.created_at, QueryTrace.id)
+            ).all()
+        notices = []
+        for row in rows:
+            steps = row.steps or {}
+            status = steps.get("status")
+            if status == "工具不可用":
+                notices.append({
+                    "id": str(row.id),
+                    "query": row.query,
+                    "status": status,
+                    "notice": UNAVAILABLE_NOTICE,
+                })
+            elif status == "工具执行失败":
+                notices.append({
+                    "id": str(row.id),
+                    "query": row.query,
+                    "status": status,
+                    "notice": FAILED_NOTICE,
+                })
+        return notices
+
+    def _degraded_for_session(kb_id: UUID, session_id: UUID) -> list[dict]:
+        with Session(engine) as session:
+            rows = session.scalars(
+                select(QueryTrace)
+                .where(QueryTrace.kb_id == kb_id, QueryTrace.session_id == session_id)
+                .order_by(QueryTrace.created_at, QueryTrace.id)
+            ).all()
+        notices = []
+        for row in rows:
+            steps = row.steps or {}
+            if steps.get("status") != "回答模型不可用":
+                continue
+            payload = steps.get("degraded") or {}
+            notices.append({
+                "id": str(row.id),
+                "query": row.query,
+                "notice": payload.get("notice") or "",
+                "fragments": payload.get("fragments") or [],
+            })
+        return notices
+
+    def _settle_trace(kb_id: UUID, session_id: UUID, trace_id: UUID, user_id: UUID, *, accepted: bool):
+        from rag.agent import pending_from_steps
+        from rag.compare import still_current
+
+        store = open_session(kb_id, session_id, user_id)
+        with Session(engine) as session:
+            row = session.scalar(
+                select(QueryTrace).where(
+                    QueryTrace.id == trace_id,
+                    QueryTrace.kb_id == kb_id,
+                    QueryTrace.session_id == session_id,
+                )
+            )
+            if row is None:
+                raise HTTPException(status_code=404, detail="这次提问不存在")
+            card = pending_from_steps(row.steps or {})
+            if card is None:
+                raise HTTPException(status_code=400, detail="这次提问不在待确认")
+            if card.get("stale"):
+                raise HTTPException(status_code=400, detail="版本已变，请重新提问")
+            query_text = row.query
+            scope = (row.steps or {}).get("scope")
+
+        # 确认之前再看一次拟采用的版本是否仍是当前版。换过版就不采用旧结论。
+        if accepted:
+            stale = still_current(engine, kb_id, _source_list(card))
+            if stale:
+                _mark_stale(kb_id, session_id, trace_id, stale)
+                raise HTTPException(status_code=409, detail="版本已变，请重新提问")
+
+        # 从图的暂停点接着跑。续跑失败不影响确认本身：已核对过的拟答复仍在 steps 里，
+        # 下面照样写助手消息和确认人移交。检查点只负责「从哪一步继续」。
+        _resume_from_pause(
+            build_retriever(kb_id, user_id, tuple(scope) if scope else None),
+            query_text,
+            trace_id,
+            "confirm" if accepted else "reject",
+        )
+
+        with Session(engine) as session:
+            row = session.scalar(
+                select(QueryTrace).where(
+                    QueryTrace.id == trace_id,
+                    QueryTrace.kb_id == kb_id,
+                    QueryTrace.session_id == session_id,
+                )
+            )
+            # 再读一次：续跑可能已经改过这一行，重复确认要靠这里判。
+            card = pending_from_steps(row.steps or {})
+            if card is None:
+                raise HTTPException(status_code=400, detail="这次提问不在待确认")
+            steps = dict(row.steps or {})
+            handoffs = list(steps.get("handoffs") or [])
+            handoffs.append({
+                "role": "确认人",
+                "tool": "confirm" if accepted else "reject",
+                "handed": card["answer"] if accepted else "拒绝",
+            })
+            steps["handoffs"] = handoffs
+            if accepted:
+                steps["status"] = "已答复"
+                store.add_message(str(session_id), "assistant", card["answer"])
+            row.steps = steps
+            flag_modified(row, "steps")
+            session.commit()
+        return {"id": str(trace_id), "status": steps["status"], "pending": _pending_for_session(kb_id, session_id)}
+
+    def _source_list(card: dict) -> list[str]:
+        """卡片上的来源拆成一行一条，用来核对版本。"""
+        raw = card.get("source") or ""
+        return [item.strip() for item in raw.replace("、", "\n").splitlines() if item.strip()]
+
+    def _mark_stale(kb_id: UUID, session_id: UUID, trace_id: UUID, stale: list[str]) -> None:
+        """把这一行标成版本已变。不写助手消息，不采用旧结论。"""
+        with Session(engine) as session:
+            row = session.scalar(
+                select(QueryTrace).where(
+                    QueryTrace.id == trace_id,
+                    QueryTrace.kb_id == kb_id,
+                    QueryTrace.session_id == session_id,
+                )
+            )
+            if row is None:
+                return
+            steps = dict(row.steps or {})
+            steps["status"] = "版本已变"
+            steps["stale"] = list(stale)
+            handoffs = list(steps.get("handoffs") or [])
+            handoffs.append({
+                "role": "确认人",
+                "tool": "confirm",
+                "handed": STALE_NOTICE,
+                "reason": STALE_NOTICE,
+                "executed": False,
+            })
+            steps["handoffs"] = handoffs
+            row.steps = steps
+            flag_modified(row, "steps")
+            session.commit()
+
+    def _resume_from_pause(retriever, query: str, trace_id: UUID, decision: str) -> None:
+        from rag.checkpoint import saver_for
+        from rag.mcp_host import bind_retriever
+        from rag.orchestrator import resume_answer
+
+        store = getattr(retriever, "vector_store", None)
+        engine_ = getattr(store, "engine", None)
+        if engine_ is None:
+            return
+        try:
+            bind_retriever(retriever)
+            with saver_for(engine_) as saver:
+                resume_answer(
+                    retriever,
+                    query,
+                    [],
+                    checkpointer=saver,
+                    thread_id=trace_id,
+                    decision=decision,
+                )
+        except Exception:
+            # 检查点缺失时走不到暂停点。数据库那一行仍是权威来源，确认照常生效。
+            pass
 
     @app.get("/api/knowledge-bases/{kb_id}/sessions/{session_id}")
     def get_session(kb_id: UUID, session_id: UUID, request: Request):
@@ -917,7 +1187,22 @@ def create_app(engine, user_id, embedding_model, answerer=None, reranker=None, o
                 }
                 for message in messages
             ],
+            "pending": _pending_for_session(kb_id, session_id),
+            "unavailable": _unavailable_for_session(kb_id, session_id),
+            "degraded": _degraded_for_session(kb_id, session_id),
         }
+
+    @app.post("/api/knowledge-bases/{kb_id}/sessions/{session_id}/traces/{trace_id}/confirm")
+    def confirm_trace(kb_id: UUID, session_id: UUID, trace_id: UUID, request: Request):
+        user_id = acting_user_id(request)
+        require_any(kb_id, user_id, CHAT_CONFIRM)
+        return _settle_trace(kb_id, session_id, trace_id, user_id, accepted=True)
+
+    @app.post("/api/knowledge-bases/{kb_id}/sessions/{session_id}/traces/{trace_id}/reject")
+    def reject_trace(kb_id: UUID, session_id: UUID, trace_id: UUID, request: Request):
+        user_id = acting_user_id(request)
+        require_any(kb_id, user_id, CHAT_CONFIRM)
+        return _settle_trace(kb_id, session_id, trace_id, user_id, accepted=False)
 
     @app.put("/api/knowledge-bases/{kb_id}/sessions/{session_id}/messages/{message_id}/mark")
     def mark_answer(kb_id: UUID, session_id: UUID, message_id: UUID, body: MarkBody, request: Request):
@@ -981,6 +1266,45 @@ def create_app(engine, user_id, embedding_model, answerer=None, reranker=None, o
             for row in rows
         ]
 
+    @app.post(
+        "/api/knowledge-bases/{kb_id}/sessions/{session_id}/traces/{trace_id}/replay/{index}"
+    )
+    def replay_step(kb_id: UUID, session_id: UUID, trace_id: UUID, index: int, request: Request):
+        """按步骤重放。只重跑这一步，不改原来的答复、状态和会话消息。"""
+        user_id = acting_user_id(request)
+        require_any(kb_id, user_id, PAGE_REVIEW, REVIEW_VIEW)
+        store = open_session(kb_id, session_id, user_id)
+        del store
+        with Session(engine) as session:
+            row = session.scalar(
+                select(QueryTrace).where(
+                    QueryTrace.id == trace_id,
+                    QueryTrace.kb_id == kb_id,
+                    QueryTrace.session_id == session_id,
+                )
+            )
+            if row is None:
+                raise HTTPException(status_code=404, detail="这次提问不存在")
+            handoffs = list((row.steps or {}).get("handoffs") or [])
+            if index < 0 or index >= len(handoffs):
+                raise HTTPException(status_code=404, detail="这一步不存在")
+            handoff = dict(handoffs[index])
+            scope = (row.steps or {}).get("scope")
+
+        from rag.replay import replay_handoff, replayable
+
+        if not replayable(handoff):
+            raise HTTPException(status_code=400, detail="这一步不能重放")
+        result = replay_handoff(
+            engine,
+            kb_id,
+            user_id,
+            tuple(scope) if scope else None,
+            handoff,
+            retriever=build_retriever(kb_id, user_id, tuple(scope) if scope else None),
+        )
+        return result
+
     @app.patch("/api/knowledge-bases/{kb_id}/sessions/{session_id}")
     def update_session(kb_id: UUID, session_id: UUID, body: SessionPatch, request: Request):
         store = require_session(kb_id, session_id, acting_user_id(request))
@@ -1015,39 +1339,115 @@ def create_app(engine, user_id, embedding_model, answerer=None, reranker=None, o
         history = store.get_context_messages(str(session_id), keep=CONTEXT_KEEP)
         store.add_message(str(session_id), "user", query)
         retriever = build_retriever(kb_id, user_id, scope)
+        if scope:
+            retriever.request_scope = list(scope)
+        retriever.trace_id = open_trace(engine, kb_id, session_id, query, scope=scope)
         generated = answer(retriever, query, history)
 
-        def events():
+        async def events():
             parts = []
             result = {}
+            wrote = False
             try:
                 while True:
-                    piece = next(generated)
+                    try:
+                        piece = await anyio.to_thread.run_sync(_pull_next, generated)
+                    except _StreamStop as stop:
+                        result = stop.value or {}
+                        break
+                    if isinstance(piece, dict):
+                        name = piece.get("status")
+                        if name in {"正在检索", "正在核对", "未找到", "核对未通过"}:
+                            yield _sse({"status": name})
+                        continue
                     parts.append(piece or "")
                     if piece:
                         yield _sse({"delta": piece})
-            except StopIteration as stop:
-                result = stop.value or {}
-            final_answer = result.get("answer") or "".join(parts)
-            sources = result.get("sources") or []
-            if sources:
-                final_answer += "\n\n参考来源：" + "、".join(sources)
-            store.add_message(str(session_id), "assistant", final_answer)
-            store.trim_session(str(session_id), keep=CONTEXT_KEEP)
-            yield _sse({
-                "done": True,
-                "answer": final_answer,
-                "sources": sources,
-                "not_found": bool(result.get("not_found")),
-            })
-            _write_trace(engine, kb_id, session_id, query, retriever, bool(result.get("not_found")))
+                final_answer = result.get("answer") or "".join(parts)
+                sources = result.get("sources") or []
+                pending = bool(result.get("pending"))
+                unavailable = bool(result.get("unavailable"))
+                timed_out = bool(result.get("timed_out"))
+                failed = bool(result.get("failed"))
+                degraded = bool(result.get("degraded"))
+                if timed_out or failed or unavailable or degraded:
+                    final_answer = ""
+                    sources = []
+                elif sources:
+                    final_answer += "\n\n参考来源：" + "、".join(sources)
+                if not pending and not unavailable and not timed_out and not failed and not degraded:
+                    store.add_message(str(session_id), "assistant", final_answer)
+                    store.trim_session(str(session_id), keep=CONTEXT_KEEP)
+                _write_trace(
+                    engine, kb_id, session_id, query, retriever, bool(result.get("not_found")),
+                    trace_id=getattr(retriever, "trace_id", None),
+                )
+                wrote = True
+                yield _sse({
+                    "done": True,
+                    "pending": pending,
+                    "unavailable": unavailable,
+                    "degraded": degraded,
+                    "notice": result.get("notice") or "",
+                    "fragments": result.get("fragments") or [],
+                    "answer": "" if unavailable or timed_out or failed or degraded else final_answer,
+                    "sources": [] if unavailable or timed_out or failed or degraded else sources,
+                    "not_found": False if unavailable else bool(result.get("not_found")),
+                })
+            except (GeneratorExit, asyncio.CancelledError):
+                if not wrote:
+                    handoffs = list(getattr(retriever, "handoffs", []) or [])
+                    if handoffs and not handoffs[-1].get("reason"):
+                        handoffs[-1]["reason"] = "已取消"
+                        retriever.handoffs = handoffs
+                    retriever.answer_status = "已取消"
+                    _write_trace(
+                        engine, kb_id, session_id, query, retriever, False,
+                        trace_id=getattr(retriever, "trace_id", None),
+                    )
+                raise
+            except Exception:
+                # 检索或模型中途抛错时，这一行不能停在「收到」。沿用已经有的「已取消」，
+                # 表示这次提问没有跑完、也没有写出答复，不另造新的状态名。
+                if not wrote:
+                    retriever.answer_status = "已取消"
+                    _write_trace(
+                        engine, kb_id, session_id, query, retriever, False,
+                        trace_id=getattr(retriever, "trace_id", None),
+                    )
+                raise
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
     return app
 
 
-def _write_trace(engine, kb_id, session_id, query: str, retriever, not_found: bool) -> None:
+def open_trace(engine, kb_id, session_id, query: str, scope=None) -> UUID:
+    """开跑时先插入这一行，状态写「收到」。跑完再补完整步骤，仍是同一行。
+
+    检查点的 thread 用这个 id，复盘仍以这一行为准。这次请求的范围也记在这里，
+    续跑和确认时沿用同一份，不重新解释请求。
+    """
+    steps = {"status": "收到"}
+    if scope:
+        steps["scope"] = list(scope)
+    with Session(engine) as session:
+        row = QueryTrace(
+            kb_id=kb_id,
+            session_id=session_id,
+            query=query,
+            steps=steps,
+        )
+        session.add(row)
+        session.flush()
+        trace_id = row.id
+        session.commit()
+    return trace_id
+
+
+def _write_trace(engine, kb_id, session_id, query: str, retriever, not_found: bool, trace_id=None) -> None:
+    from rag.agent import usage_summary
+
     steps = {
         "recall": {"vector": [], "lexical": []},
         "fused": [],
@@ -1060,13 +1460,34 @@ def _write_trace(engine, kb_id, session_id, query: str, retriever, not_found: bo
     traced = reader() if reader else None
     if traced:
         steps = dict(traced)
+    elif not not_found:
+        steps["not_found"] = False
     if not_found:
         steps["not_found"] = True
         steps["context"] = []
     handoffs = getattr(retriever, "handoffs", None)
     if handoffs:
         steps["handoffs"] = list(handoffs)
+    status = getattr(retriever, "answer_status", None)
+    if status:
+        steps["status"] = status
+    degraded = getattr(retriever, "degraded", None)
+    if degraded:
+        steps["degraded"] = degraded
+    variants = getattr(retriever, "query_variants", None)
+    if variants:
+        steps["queries"] = list(variants)
+    usage = usage_summary(steps.get("handoffs") or [])
+    if usage:
+        steps["usage"] = usage
     with Session(engine) as session:
+        if trace_id is not None:
+            row = session.get(QueryTrace, trace_id)
+            if row is not None:
+                row.steps = steps
+                flag_modified(row, "steps")
+                session.commit()
+                return
         session.add(QueryTrace(
             kb_id=kb_id,
             session_id=session_id,
@@ -1083,6 +1504,18 @@ def _public_session(item: dict) -> dict:
         "pinned": bool(item["pinned"]),
         "count": item["count"],
     }
+
+
+class _StreamStop(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+def _pull_next(generated):
+    try:
+        return next(generated)
+    except StopIteration as stop:
+        raise _StreamStop(stop.value) from None
 
 
 def _sse(payload: dict) -> str:

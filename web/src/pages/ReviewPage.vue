@@ -18,10 +18,17 @@ let requestId = 0;
 const reviews = computed(() => {
   const aligned = alignTraces(messages.value, traces.value);
   return messages.value.flatMap((item, index) => {
-    if (item.role !== "assistant" || !aligned[index]) return [];
-    const previous = messages.value[index - 1];
-    const question = previous?.role === "user" ? previous.content : item.content;
-    return [{ question, trace: aligned[index], key: aligned[index].id || index }];
+    const trace = aligned[index];
+    if (!trace) return [];
+    if (item.role === "assistant") {
+      const previous = messages.value[index - 1];
+      const question = previous?.role === "user" ? previous.content : item.content;
+      return [{ question, trace, key: trace.id || index }];
+    }
+    if (item.role === "user" && messages.value[index + 1]?.role !== "assistant") {
+      return [{ question: item.content, trace, key: trace.id || index }];
+    }
+    return [];
   });
 });
 
@@ -125,7 +132,7 @@ onMounted(refresh);
       <p v-if="sessionId && reviews.length === 0" class="muted">这个会话还没有复盘</p>
       <article v-for="item in reviews" :key="item.key" class="review">
         <h2>{{ item.question }}</h2>
-        <TraceView :trace="item.trace" />
+        <TraceView :trace="item.trace" :session-id="sessionId" />
       </article>
     </section>
   </div>

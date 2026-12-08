@@ -176,6 +176,20 @@ export function listComparisons(kbId) {
   return request(`/api/knowledge-bases/${kbId}/comparisons`);
 }
 
+export function confirmPending(kbId, sessionId, traceId) {
+  return request(
+    `/api/knowledge-bases/${kbId}/sessions/${sessionId}/traces/${traceId}/confirm`,
+    { method: "POST" },
+  );
+}
+
+export function rejectPending(kbId, sessionId, traceId) {
+  return request(
+    `/api/knowledge-bases/${kbId}/sessions/${sessionId}/traces/${traceId}/reject`,
+    { method: "POST" },
+  );
+}
+
 export function setAnswerMark(kbId, sessionId, messageId, label) {
   return request(
     `/api/knowledge-bases/${kbId}/sessions/${sessionId}/messages/${messageId}/mark`,
@@ -200,6 +214,10 @@ export function removeDocumentTag(kbId, filename, name) {
 
 export function retryJobs(kbId) {
   return request(`/api/knowledge-bases/${kbId}/jobs/retry`, { method: "POST" });
+}
+
+export function retryJob(kbId, jobId) {
+  return request(`/api/knowledge-bases/${kbId}/jobs/${jobId}/retry`, { method: "POST" });
 }
 
 export function listSessions(kbId) {
@@ -232,4 +250,10 @@ export function deleteSession(kbId, sessionId) {
 
 export function listTraces(kbId, sessionId) {
   return request(`/api/knowledge-bases/${kbId}/sessions/${sessionId}/traces`);
+}
+
+export function replayStep(kbId, sessionId, traceId, index) {
+  return request(`/api/knowledge-bases/${kbId}/sessions/${sessionId}/traces/${traceId}/replay/${index}`, {
+    method: "POST",
+  });
 }

@@ -62,15 +62,122 @@ class DocumentLoader:
         """批量加载多个文件"""
         return [self.load(fp) for fp in file_paths]
 
-    def _load_pdf(self, path: Path) -> tuple[str, list]:
-        """用已有的 pdfplumber 按页抽出正文和表格。页码从 1 开始。"""
-        import pdfplumber
+    # 同一行里，左右格子空出这么多才算表格的两列。普通词距远小于它。
+    _COLUMN_GAP = 36
 
+    def load_digital_pdf(self, path: str | Path, recognize=None) -> Document:
+        """读取 PDF 文字层。有文字的页不调用 recognize。没有文字层时识别失败会带上页码。"""
+        path = Path(path)
+        from docling.backend.docling_parse_backend import ThreadedDoclingParseDocumentBackend
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.document import InputDocument
+
+        incoming = InputDocument(path, InputFormat.PDF, ThreadedDoclingParseDocumentBackend)
+        backend = incoming._backend
+        pages = []
+        try:
+            for page in backend.iter_pages():
+                cells = [cell for cell in page.get_text_cells() if (cell.text or "").strip()]
+                if cells:
+                    pages.append((page.page_no, self._digital_blocks(cells, page.page_no)))
+                    continue
+                text = ""
+                if recognize is not None:
+                    try:
+                        text = str(recognize(page.page_no) or "").strip()
+                    except Exception:
+                        text = ""
+                if not text:
+                    raise RuntimeError(f"第{page.page_no}页没有文字层，识别失败")
+                pages.append((page.page_no, [{
+                    "content": text,
+                    "content_type": "text",
+                    "page": page.page_no,
+                }]))
+        finally:
+            if backend is not None:
+                backend.unload()
         blocks = []
-        with pdfplumber.open(path) as pdf:
-            for index, page in enumerate(pdf.pages, start=1):
-                blocks.extend(self._pdf_page_blocks(page, index))
-        return self._join(blocks), blocks
+        for _, page_blocks in sorted(pages, key=lambda item: item[0]):
+            blocks.extend(page_blocks)
+        blocks = self._merge_continued_tables(blocks)
+        return Document(
+            content=self._join(blocks),
+            metadata={"source": path.name, "file_path": str(path)},
+            blocks=blocks,
+        )
+
+    def _digital_blocks(self, cells, page_no: int) -> list:
+        placed = []
+        for cell in cells:
+            box = cell.rect.to_bounding_box()
+            placed.append((box.t, box.b, box.l, box.r, cell.text.strip()))
+        placed.sort(key=lambda item: (item[0], item[2]))
+        lines = []
+        for top, bottom, left, right, text in placed:
+            if lines and top <= lines[-1]["bottom"] and bottom >= lines[-1]["top"]:
+                lines[-1]["cells"].append((left, right, text))
+                lines[-1]["top"] = min(lines[-1]["top"], top)
+                lines[-1]["bottom"] = max(lines[-1]["bottom"], bottom)
+            else:
+                lines.append({"top": top, "bottom": bottom, "cells": [(left, right, text)]})
+        blocks = []
+        text_lines: list[str] = []
+        table_rows: list[str] = []
+
+        def flush_text() -> None:
+            if text_lines:
+                blocks.append({"content": "\n".join(text_lines), "content_type": "text", "page": page_no})
+                text_lines.clear()
+
+        def flush_table() -> None:
+            if table_rows:
+                blocks.append({"content": "\n".join(table_rows), "content_type": "table", "page": page_no})
+                table_rows.clear()
+
+        for line in lines:
+            ordered = sorted(line["cells"], key=lambda item: item[0])
+            groups = [[ordered[0]]]
+            for left, right, text in ordered[1:]:
+                if left - groups[-1][-1][1] > self._COLUMN_GAP:
+                    groups.append([(left, right, text)])
+                else:
+                    groups[-1].append((left, right, text))
+            pieces = [" ".join(item[2] for item in group) for group in groups]
+            if len(pieces) > 1:
+                flush_text()
+                table_rows.append(" | ".join(pieces))
+            else:
+                flush_table()
+                text_lines.append(pieces[0])
+        flush_text()
+        flush_table()
+        return blocks
+
+    @staticmethod
+    def _merge_continued_tables(blocks: list) -> list:
+        """上一页以表格结束、下一页以表格开始时，合成一块，页码留在开始页。"""
+        merged = []
+        last_page = None
+        for block in blocks:
+            if (
+                last_page is not None
+                and block["content_type"] == "table"
+                and block["page"] == last_page + 1
+            ):
+                merged[-1]["content"] = merged[-1]["content"] + "\n" + block["content"]
+                last_page = block["page"]
+                continue
+            merged.append(block)
+            last_page = block["page"] if block["content_type"] == "table" else None
+        return merged
+
+    def _load_pdf(self, path: Path) -> tuple[str, list]:
+        """PDF 只走文字层读取。有文字的页不识别。"""
+        from rag.ingest import recognize_page
+
+        document = self.load_digital_pdf(path, recognize=recognize_page)
+        return document.content, document.blocks
 
     def _load_docx(self, path: Path) -> tuple[str, list]:
         """按正文顺序读 DOCX。只计显式分页符，读不到就不编。"""
@@ -95,38 +202,6 @@ class DocumentLoader:
                 page += self._page_breaks(child)
         return self._join(blocks), blocks
 
-    def _pdf_page_blocks(self, page, page_no: int) -> list:
-        """表格和正文按从上到下的顺序输出，表格才能带上它上方的章节。"""
-        tables = page.find_tables() or []
-        if not tables:
-            text = (page.extract_text() or "").strip()
-            return [{"content": text, "content_type": "text", "page": page_no}] if text else []
-        events = []
-        for table in tables:
-            content = self._table_lines(table.extract() or [])
-            if content:
-                events.append((table.bbox[1], 1, "table", content))
-        words = [word for word in (page.extract_words() or []) if not self._inside_table(word, tables)]
-        for top, line in self._word_lines(words):
-            events.append((top, 0, "text", line))
-        events.sort()
-        blocks = []
-        buffer: list[str] = []
-
-        def flush() -> None:
-            if buffer:
-                blocks.append({"content": "\n".join(buffer), "content_type": "text", "page": page_no})
-                buffer.clear()
-
-        for _, _, kind, content in events:
-            if kind == "text":
-                buffer.append(content)
-            else:
-                flush()
-                blocks.append({"content": content, "content_type": "table", "page": page_no})
-        flush()
-        return blocks
-
     @staticmethod
     def _page_breaks(element) -> int:
         from docx.oxml.ns import qn
@@ -145,35 +220,6 @@ class DocumentLoader:
             if any(cells):
                 lines.append(" | ".join(cells))
         return "\n".join(lines).strip()
-
-    @staticmethod
-    def _table_lines(rows) -> str:
-        lines = []
-        for row in rows:
-            cells = [str(cell or "").strip().replace("\n", " ") for cell in row]
-            if any(cells):
-                lines.append(" | ".join(cells))
-        return "\n".join(lines).strip()
-
-    @staticmethod
-    def _inside_table(word, tables) -> bool:
-        x0, top, x1, bottom = word["x0"], word["top"], word["x1"], word["bottom"]
-        for table in tables:
-            left, table_top, right, table_bottom = table.bbox
-            if x0 >= left - 1 and x1 <= right + 1 and top >= table_top - 1 and bottom <= table_bottom + 1:
-                return True
-        return False
-
-    @staticmethod
-    def _word_lines(words) -> list[tuple[float, str]]:
-        lines: dict[int, list] = {}
-        for word in words:
-            lines.setdefault(round(word["top"]), []).append(word)
-        rows = []
-        for top in sorted(lines):
-            ordered = sorted(lines[top], key=lambda item: item["x0"])
-            rows.append((float(top), " ".join(item["text"] for item in ordered)))
-        return rows
 
     @staticmethod
     def _join(blocks) -> str:

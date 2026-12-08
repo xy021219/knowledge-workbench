@@ -208,6 +208,9 @@ def _item(res, **extra) -> dict:
         "content": res.content[:240],
         "chapter": str(res.metadata.get("chapter") or ""),
     }
+    page = res.metadata.get("page")
+    if page not in (None, ""):
+        item["page"] = page
     item.update(extra)
     return item
 

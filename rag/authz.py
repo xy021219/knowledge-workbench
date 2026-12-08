@@ -29,9 +29,11 @@ COMPARE_VIEW = "compare:view"
 COMPARE_SAVE = "compare:save"
 CHAT_ASK = "chat:ask"
 CHAT_MARK = "chat:mark"
+CHAT_CONFIRM = "chat:confirm"
 REVIEW_VIEW = "review:view"
 ROLE_MANAGE = "role:manage"
 KB_CREATE = "kb:create"
+KB_DELETE = "kb:delete"
 ACCOUNT_CREATE = "account:create"
 
 LIBRARY_GROUPS = (
@@ -55,12 +57,14 @@ LIBRARY_GROUPS = (
     ("对话", (
         (CHAT_ASK, "提问"),
         (CHAT_MARK, "标记回答"),
+        (CHAT_CONFIRM, "确认结论"),
     )),
     ("复盘", (
         (REVIEW_VIEW, "查看复盘"),
     )),
     ("权限", (
         (ROLE_MANAGE, "管理本库角色"),
+        (KB_DELETE, "删除本库"),
     )),
 )
 

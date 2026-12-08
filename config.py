@@ -42,7 +42,7 @@ class EmbeddingConfig:
 
     实习生建议先用 local 模式跑通流程，再按需切换。
     """
-    mode: str = os.getenv("EMBEDDING_MODE", "api")  # "local" 或 "api"
+    mode: str = os.getenv("EMBEDDING_MODE", "api")  # "local"、"api" 或 "stub"
 
     # local 模式：sentence-transformers 模型名
     # paraphrase-multilingual-MiniLM-L12-v2 支持中文，体积小，速度快
@@ -57,6 +57,11 @@ class EmbeddingConfig:
     # 默认 1536 对应 text-embedding-3-small；本地 MiniLM 是 384。
     # 改这个值要新写迁移并整库重新入库，不能在同一列里混两种模型。
     dimensions: int = int(os.getenv("EMBEDDING_DIM", "1536"))
+
+    # 失败重试次数。嵌入调用是幂等的，重试一次没有副作用。
+    # 压测发现嵌入接口在并发下偶尔会在 TLS 握手阶段断连（10 线程 50 次里 1 次），
+    # 这不是本项目能改的，靠重试扛过去。0 表示不重试。
+    retries: int = int(os.getenv("EMBEDDING_RETRIES", "1"))
 
 
 @dataclass
@@ -134,9 +139,14 @@ class RerankConfig:
     model: str = os.getenv("RERANK_MODEL", "")       # 留空 = 用主 LLM 的模型
     temperature: float = 0.0                          # 打分要稳定，温度设 0
     max_tokens: int = 512
-    batch_size: int = 8      # 每批给 LLM 打分的候选数（避免超长）
+    batch_size: int = 10     # 每批给 LLM 打分的候选数（避免超长）
+    # 恰好等于 candidate_k 默认值 10：10 条候选一次打完，只走一次模型往返。
+    # 原来是 8，10 条要分两批，白多一次往返——压测拆耗时发现检索占 76%，
+    # 其中精排的两次调用是大头，所以改成一批。
     candidate_k: int = 10    # 送入精排的候选上限（召回池先截前 N 再打分）
-    enabled: bool = True     # False = 跳过精排，直接按召回分数排序
+    # 关掉精排的环境变量。CI 里没有真实 LLM，用 `RERANK_ENABLED=0` 让它跳过，
+    # 这样检索链路仍完整（召回、融合、白名单、阈值、预算都在），只是不打分。
+    enabled: bool = os.getenv("RERANK_ENABLED", "1") != "0"  # False = 跳过精排，直接按召回分数排序
     retries: int = 1         # 单批打分失败后的重试次数（0 = 不重试）
 
 
@@ -153,6 +163,70 @@ class FilterConfig:
     min_score: float = 0.7    # 重排分数阈值：低于该值的候选被丢弃（0 = 不过滤）
     max_tokens: int = 1200    # Token 预算：喂给大模型的上下文总 token 上限
     fallback_top_k: int = 3   # 过滤后为空时兜底保留的条数（避免"无上下文可用"）
+
+
+@dataclass
+class McpConfig:
+    """本机 MCP 服务。只监听 127.0.0.1，端口可用 MCP_PORT 覆盖。"""
+    port: int = int(os.getenv("MCP_PORT", "8765"))
+
+
+@dataclass
+class RouteConfig:
+    """协调者分流用的模型。未单独配置时与主回答相同，调用点只读这一套。"""
+    api_key: str = os.getenv("ROUTE_API_KEY") or os.getenv("LLM_API_KEY", "sk-your-api-key-here")
+    base_url: str = os.getenv("ROUTE_BASE_URL") or os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1")
+    model: str = os.getenv("ROUTE_MODEL") or os.getenv("LLM_MODEL", "deepseek-chat")
+
+
+@dataclass
+class AgentBudgetConfig:
+    """核对和回答短文的 Token 上限。检索四步的 K 和 filter.max_tokens 不在这里。"""
+    compose_max_tokens: int = 600
+    checker_max_tokens: int = 800
+    step_timeout_seconds: float = 30
+    model_retries: int = 1
+    segment_limit: int = 3  # 一次提问最多查几份点名的当前文档。不管四步的上下文 K
+    query_max_chars: int = 400  # 模型给的检索问句最长多少字，超了直接拒绝，不截断
+    top_k_max: int = 5  # 模型给的 top_k 上限，和工具层封顶一致，不放宽
+    # 摘要模型不可用时的降级上限。逐条截断后再拼，避免把长段原文搬进摘要。
+    summary_line_chars: int = 80  # 降级摘要里每条消息最多留几个字
+    summary_max_chars: int = 400  # 降级摘要总长上限
+
+
+@dataclass
+class QueryVariantConfig:
+    """检索前的问句变体。默认全关，只看评测数字决定打开哪一项。
+
+    这里只管在调用流水线之前多产生几个问句字符串。四步的召回、精排、阈值、
+    预算和上下文 K 不在这里，也不因为变体变多而放大。
+
+    四个开关可以从环境变量打开，方便在页面上验证而不改代码：
+    QUERY_VARIANT、QUERY_VARIANT_REWRITE、QUERY_VARIANT_MULTI、QUERY_VARIANT_STEP_BACK。
+    只有值 1 算打开，其它一律当关闭。
+    """
+    enabled: bool = False        # 总开关。关闭时原句是唯一问句
+    rewrite: bool = False        # 把口语问句收成更接近章节标题的一句
+    multi: bool = False          # 同一意图的有限个问句各跑一次四步
+    step_back: bool = False      # 先问一句更泛的概念句，再和原句一起检索
+    multi_limit: int = 3         # 一次提问最多几个问句，含原句
+    step_back_text: str = ""     # 泛化问句。留空则由 route 模型生成
+    rewrite_max_chars: int = 60  # 改写结果超过这个长度就当失败，退回原句
+    # 构造时是否读环境变量。评测要显式指定开关，所以传 False 关掉这一层。
+    from_env: bool = True
+
+    def __post_init__(self):
+        """从环境变量补上开关。字段默认值是关闭，这里只在环境显式为 1 时打开。"""
+        if not self.from_env:
+            return
+        for field, name in (
+            ("enabled", "QUERY_VARIANT"),
+            ("rewrite", "QUERY_VARIANT_REWRITE"),
+            ("multi", "QUERY_VARIANT_MULTI"),
+            ("step_back", "QUERY_VARIANT_STEP_BACK"),
+        ):
+            if os.getenv(name) == "1":
+                setattr(self, field, True)
 
 
 @dataclass
@@ -182,6 +256,10 @@ class AppConfig:
     recall: RecallConfig = field(default_factory=RecallConfig)
     rerank: RerankConfig = field(default_factory=RerankConfig)
     filter: FilterConfig = field(default_factory=FilterConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
+    route: RouteConfig = field(default_factory=RouteConfig)
+    agent: AgentBudgetConfig = field(default_factory=AgentBudgetConfig)
+    query_variant: QueryVariantConfig = field(default_factory=QueryVariantConfig)
 
     def ensure_dirs(self):
         """确保所有数据目录存在"""

@@ -362,10 +362,17 @@ class QueryTrace(Base):
 
 
 class AuditLog(Base):
+    """审计日志。
+
+    `kb_id` 不做外键，且可空。原因：删库之后「谁上传过、谁删过文档」这些记录
+    要留下来，而库已经不存在了。若加外键，删库就会被历史审计挡住。
+    读审计时按 kb_id 关联知识库要允许关联不上——这是有意的，不是缺陷。
+    """
+
     __tablename__ = "audit_log"
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=new_id)
-    kb_id: Mapped[UUID] = mapped_column(ForeignKey("knowledge_base.id"))
+    kb_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
     user_id: Mapped[UUID] = mapped_column(ForeignKey("app_user.id"))
     action: Mapped[str] = mapped_column(String(64))
     object_type: Mapped[str] = mapped_column(String(64))

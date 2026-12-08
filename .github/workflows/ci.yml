@@ -1,0 +1,183 @@
+name: CI
+
+# 三道门，按依赖顺序：
+# 1. 单元与集成测试（pytest + 前端 node --test）。用桩，不需要密钥。
+# 2. 功能回归（bench/smoke.py）。起真实进程，跑接口层的全部项。
+# 3. 评测计数（rag.eval）。六行数字必须与记录一致。
+#
+# 都没有真实大模型密钥：嵌入走 EMBEDDING_MODE=stub，精排用 RERANK_ENABLED=0 关掉，
+# 问答类项在 smoke 里用 --no-model 跳过。所以这道 CI 验的是「接线有没有断」，
+# 不是「检索效果好不好」——后者要看 docs/phase-N/test-record.md 里的本地记录。
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: 测试与功能回归
+    runs-on: ubuntu-latest
+    # 整个作业的硬上限。不设的话默认 6 小时，一个挂住的 step 会拖到那时候。
+    # 正常全程约 10 分钟，30 分钟足够。
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag
+          POSTGRES_DB: rag
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U rag -d rag"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # 数据库：主库和测试库分开，测试用 rag_test
+      DATABASE_URL: postgresql+psycopg://rag:rag@localhost:5432/rag
+      TEST_DATABASE_URL: postgresql+psycopg://rag:rag@localhost:5432/rag_test
+      # 本地用户密码。CI 里是固定值，不是密钥。
+      LOCAL_PASSWORD: ci-local-password
+      AUTH_SECRET: ci-auth-secret-at-least-32-bytes-long!!
+      # 不连真实模型：嵌入用确定性桩。精排**不在这里关**——
+      # pytest 里有若干用例假定精排开启（它们自己注入假打分器），
+      # 关掉会让那些用例失败。只在起服务跑 smoke 的那一步关。
+      EMBEDDING_MODE: stub
+      LLM_API_KEY: sk-ci-not-a-real-key
+      LLM_BASE_URL: http://127.0.0.1:9/v1
+      MCP_PORT: "8765"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: 装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: 建测试库
+        run: |
+          PGPASSWORD=rag psql -h localhost -U rag -d rag -c "CREATE DATABASE rag_test;"
+
+      - name: 跑后端测试
+        # 用默认配置跑。测试自己注入桩，不需要也不应该关精排——
+        # 若干用例假定精排开启。
+        timeout-minutes: 20
+        run: pytest -q --ignore=test_rag.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 装前端依赖
+        working-directory: web
+        run: npm ci
+
+      - name: 跑前端测试
+        working-directory: web
+        timeout-minutes: 5
+        run: node --test src/*.test.mjs
+
+      # ---- 起三个进程做功能回归 ----
+      # 从这一步起关掉精排：没有真实 LLM，精排会超时。
+      # 检索的其余步骤（召回、融合、白名单、阈值、预算）仍在跑。
+      - name: 起 API
+        timeout-minutes: 3
+        env:
+          RERANK_ENABLED: "0"
+        run: |
+          nohup python api_app.py > /tmp/api.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf --max-time 2 http://127.0.0.1:8000/ > /dev/null; then
+              echo "API 已就绪"; exit 0
+            fi
+            sleep 2
+          done
+          echo "API 没起来："; cat /tmp/api.log; exit 1
+
+      - name: 起入库 worker
+        timeout-minutes: 1
+        env:
+          RERANK_ENABLED: "0"
+        run: nohup python -m rag.ingest_worker > /tmp/worker.log 2>&1 &
+
+      - name: 起 MCP 服务
+        timeout-minutes: 3
+        env:
+          RERANK_ENABLED: "0"
+        run: |
+          nohup python -m rag.mcp_server > /tmp/mcp.log 2>&1 &
+
+          # 不能用 GET /mcp 探活：streamable HTTP 对 GET 建立的是事件流，
+          # 不会返回普通响应，curl 会一直等下去（这就是上一次 CI 卡 3 小时的原因）。
+          # 改成先等端口能连上，再用 MCP 客户端发一次 tools/list。
+          python - <<'PY'
+          import socket
+          import sys
+          import time
+
+          deadline = time.time() + 45
+          while time.time() < deadline:
+              sock = socket.socket()
+              sock.settimeout(1)
+              try:
+                  sock.connect(("127.0.0.1", 8765))
+                  print("MCP 端口已监听")
+                  break
+              except OSError:
+                  time.sleep(1)
+              finally:
+                  sock.close()
+          else:
+              sys.exit("MCP 端口 45 秒内没起来")
+
+          from rag.mcp_host import list_tools
+
+          names = [item["name"] for item in list_tools()]
+          print("MCP 公布的工具:", names)
+          if "rag_retrieve" not in names:
+              sys.exit("MCP 没有公布 rag_retrieve")
+          PY
+
+      - name: 准备验收数据
+        id: prepare
+        timeout-minutes: 8
+        env:
+          RERANK_ENABLED: "0"
+        run: |
+          python -m bench.ci_prepare | tee /tmp/prepare.log
+          KB=$(sed -n 's/^SMOKE_KB=//p' /tmp/prepare.log | tail -1)
+          if [ -z "$KB" ]; then echo "没拿到库 id"; exit 1; fi
+          echo "kb=$KB" >> "$GITHUB_OUTPUT"
+
+      - name: 功能回归（接口层）
+        timeout-minutes: 5
+        run: |
+          python -m bench.smoke --base http://127.0.0.1:8000 \
+            --kb "${{ steps.prepare.outputs.kb }}" \
+            --user local --password "$LOCAL_PASSWORD" --no-model
+
+      - name: 评测计数
+        timeout-minutes: 5
+        run: python -m rag.eval
+
+      - name: 失败时打印进程日志
+        if: failure()
+        run: |
+          echo "===== API ====="; tail -80 /tmp/api.log || true
+          echo "===== worker ====="; tail -40 /tmp/worker.log || true
+          echo "===== MCP ====="; tail -40 /tmp/mcp.log || true
+          echo "===== prepare ====="; tail -40 /tmp/prepare.log || true
